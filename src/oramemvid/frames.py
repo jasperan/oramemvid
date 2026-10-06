@@ -11,6 +11,17 @@ def _hash_content(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def find_frame_by_content(conn: oracledb.Connection, content: str) -> int | None:
+    """Return the frame_id already storing this exact content, if any."""
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT frame_id FROM frames WHERE content_hash = :hash",
+        {"hash": _hash_content(content)},
+    )
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
 def create_frame(
     conn: oracledb.Connection,
     uri: str,
@@ -24,14 +35,9 @@ def create_frame(
     content_hash = _hash_content(content)
     cursor = conn.cursor()
 
-    # Check for duplicate
-    cursor.execute(
-        "SELECT frame_id FROM frames WHERE content_hash = :hash",
-        {"hash": content_hash},
-    )
-    existing = cursor.fetchone()
-    if existing:
-        return existing[0]
+    existing = find_frame_by_content(conn, content)
+    if existing is not None:
+        return existing
 
     tags_json = json.dumps(tags) if tags else None
 
@@ -134,8 +140,17 @@ def list_frames(
 
 def delete_frame(conn: oracledb.Connection, frame_id: int) -> bool:
     cursor = conn.cursor()
+    cursor.execute("SELECT doc_id FROM frames WHERE frame_id = :id", {"id": frame_id})
+    row = cursor.fetchone()
+    doc_id = row[0] if row else None
     cursor.execute("DELETE FROM memory_cards WHERE source_frame_id = :id", {"id": frame_id})
     cursor.execute("DELETE FROM frames WHERE frame_id = :id", {"id": frame_id})
     deleted = cursor.rowcount > 0
+    if deleted and doc_id is not None:
+        cursor.execute(
+            "UPDATE documents SET total_frames = "
+            "(SELECT COUNT(*) FROM frames WHERE doc_id = :doc_id) WHERE doc_id = :doc_id",
+            {"doc_id": doc_id},
+        )
     conn.commit()
     return deleted
