@@ -151,7 +151,7 @@ def search_text(
         time_from=time_from, time_to=time_to, tags=tags,
         entity=entity, kind=kind,
     )
-    params: dict = {"query": safe_query, "top_k": top_k, **filter_params}
+    params: dict = {"top_k": top_k, **filter_params}
 
     # Try Oracle Text CONTAINS first unless the caller explicitly selected
     # the degraded CLOB-safe fallback.
@@ -164,7 +164,7 @@ def search_text(
                 WHERE CONTAINS(f.content, :query, 1) > 0 {filter_sql}
                 ORDER BY relevance DESC
                 FETCH FIRST :top_k ROWS ONLY
-            """, params)
+            """, {**params, "query": safe_query})
         except oracledb.DatabaseError as exc:
             if mode == "oracle_text":
                 raise SearchCapabilityError(
