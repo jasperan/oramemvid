@@ -70,6 +70,8 @@ def chunk_text(text: str, chunk_size: int = 512, chunk_overlap: int = 50) -> lis
         chunk = " ".join(words[start:end])
         if chunk.strip():
             chunks.append(chunk)
+        if end >= len(words):
+            break
         start = end - chunk_overlap
     return chunks
 

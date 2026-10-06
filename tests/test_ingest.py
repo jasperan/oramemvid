@@ -68,3 +68,15 @@ def test_ingest_duplicate_file_skips(db_conn):
         r2 = ingest_file(conn=db_conn, file_path=path, provider=provider)
     assert r2["skipped"] is True
     assert r2["doc_id"] == r1["doc_id"]
+
+
+def test_chunk_text_has_no_redundant_trailing_chunk():
+    # 12 words, size 10, overlap 3: second chunk (words 7..12) ends the text;
+    # a third chunk would be a strict subset of the second.
+    text = " ".join(f"w{i}" for i in range(12))
+    chunks = chunk_text(text, chunk_size=10, chunk_overlap=3)
+    assert len(chunks) == 2
+    assert chunks[-1].split()[-1] == "w11"
+    exact = " ".join(f"w{i}" for i in range(17))
+    chunks = chunk_text(exact, chunk_size=10, chunk_overlap=3)
+    assert len(chunks) == 2
