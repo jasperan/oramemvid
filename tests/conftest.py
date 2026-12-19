@@ -1,8 +1,36 @@
+import socket
+
 import pytest
 import oracledb
 from oramemvid.config import Settings
 
 _schema_initialized = False
+_ORACLE_FIXTURES = {"db_conn", "db_pool"}
+
+
+class OfflineTestNetworkError(AssertionError):
+    """An offline test tried to open a network connection."""
+
+
+@pytest.fixture(autouse=True)
+def _offline_tests_cannot_open_sockets(request, monkeypatch):
+    """Only Oracle-backed tests may reach a live service; every other test must stay offline.
+
+    A test is Oracle-backed when it carries the `oracle` marker or requests `db_conn`/`db_pool`.
+    """
+    if request.node.get_closest_marker("oracle") is not None:
+        return
+    if _ORACLE_FIXTURES & set(request.fixturenames):
+        return
+
+    def refuse(*_args, **_kwargs):
+        raise OfflineTestNetworkError(
+            "offline test opened a network connection: mock the client, "
+            "or mark the test `oracle` if it needs a live service"
+        )
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
 
 
 def _acquire_or_skip(db_pool):

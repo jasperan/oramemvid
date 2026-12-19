@@ -2,7 +2,7 @@ import hashlib
 import os
 import oracledb
 from oramemvid.embeddings import EmbeddingProvider
-from oramemvid.frames import create_frame
+from oramemvid.frames import create_frame, find_frame_by_content
 from oramemvid.llm import LLMProvider
 from oramemvid.memory_cards import create_cards_from_llm
 
@@ -70,6 +70,8 @@ def chunk_text(text: str, chunk_size: int = 512, chunk_overlap: int = 50) -> lis
         chunk = " ".join(words[start:end])
         if chunk.strip():
             chunks.append(chunk)
+        if end >= len(words):
+            break
         start = end - chunk_overlap
     return chunks
 
@@ -112,12 +114,14 @@ def ingest_file(
         frame_ids = []
         for i, chunk in enumerate(chunks):
             uri = f"file://{filename}/chunk/{i}"
+            is_new = find_frame_by_content(conn, chunk) is None
             frame_id = create_frame(
                 conn=conn, uri=uri, content=chunk, provider=provider,
                 title=f"{filename} (chunk {i})", doc_id=doc_id, commit=False,
             )
             frame_ids.append(frame_id)
-            create_cards_from_llm(conn, llm, chunk, frame_id, commit=False)
+            if is_new:
+                create_cards_from_llm(conn, llm, chunk, frame_id, commit=False)
 
         cursor.execute("UPDATE documents SET total_frames = :count WHERE doc_id = :id", {"count": len(frame_ids), "id": doc_id})
         conn.commit()
@@ -139,12 +143,14 @@ def ingest_text(
     try:
         for i, chunk in enumerate(chunks):
             chunk_uri = f"{uri}/chunk/{i}" if len(chunks) > 1 else uri
+            is_new = find_frame_by_content(conn, chunk) is None
             frame_id = create_frame(
                 conn=conn, uri=chunk_uri, content=chunk, provider=provider,
                 title=title or f"text (chunk {i})", commit=False,
             )
             frame_ids.append(frame_id)
-            create_cards_from_llm(conn, llm, chunk, frame_id, commit=False)
+            if is_new:
+                create_cards_from_llm(conn, llm, chunk, frame_id, commit=False)
         conn.commit()
     except Exception:
         conn.rollback()

@@ -74,6 +74,9 @@ class _TextSearchCursor:
 
     def execute(self, sql, params=None):
         self.calls.append(sql)
+        # python-oracledb rejects named binds that the statement lacks.
+        for name in params or {}:
+            assert f":{name}" in sql, f"unused bind variable {name!r}"
         if self.fail_contains and "CONTAINS" in sql:
             raise oracledb.DatabaseError("Oracle Text unavailable")
 

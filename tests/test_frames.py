@@ -67,3 +67,30 @@ def test_delete_frame(db_conn, mock_ollama_provider):
 
 def test_get_nonexistent_frame(db_conn):
     assert get_frame(db_conn, 999999) is None
+
+
+def test_delete_frame_updates_document_total_frames(db_conn, mock_ollama_provider):
+    import uuid
+    cur = db_conn.cursor()
+    doc_var = cur.var(__import__("oracledb").NUMBER)
+    cur.execute(
+        "INSERT INTO documents (filename, doc_type, file_hash) VALUES (:f, 'txt', :h) "
+        "RETURNING doc_id INTO :d",
+        {"f": "x.txt", "h": uuid.uuid4().hex, "d": doc_var},
+    )
+    doc_id = int(doc_var.getvalue()[0])
+    with patch.object(mock_ollama_provider, "embed", side_effect=_mock_embed):
+        ids = [
+            create_frame(db_conn, f"test://tf/{i}", f"total frames {uuid.uuid4()}",
+                         mock_ollama_provider, doc_id=doc_id, commit=False)
+            for i in range(2)
+        ]
+    cur.execute("UPDATE documents SET total_frames = 2 WHERE doc_id = :d", {"d": doc_id})
+    try:
+        assert delete_frame(db_conn, ids[0]) is True
+        cur.execute("SELECT total_frames FROM documents WHERE doc_id = :d", {"d": doc_id})
+        assert cur.fetchone()[0] == 1
+    finally:
+        delete_frame(db_conn, ids[1])
+        cur.execute("DELETE FROM documents WHERE doc_id = :d", {"d": doc_id})
+        db_conn.commit()
