@@ -8,8 +8,9 @@ services:
     volumes:
       - oracle_data:/opt/oracle/oradata
       - ./docker/startup:/opt/oracle/scripts/startup:ro
+      - ./docker/healthcheck.sql:/opt/oracle/scripts/healthcheck.sql:ro
     healthcheck:
-      test: ["CMD", "sqlplus", "-L", "sys/oramemvid_dev@//localhost:1521/FREEPDB1 as sysdba", "@/dev/null"]
+      test: ["CMD", "sqlplus", "-L", "sys/oramemvid_dev@//localhost:1521/FREEPDB1 as sysdba", "@/opt/oracle/scripts/healthcheck.sql"]
       interval: 30s
       timeout: 10s
       retries: 10
