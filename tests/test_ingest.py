@@ -103,7 +103,7 @@ def test_ingest_text_does_not_recreate_cards_for_deduped_chunk(db_conn):
         r2 = ingest_text(conn=db_conn, text=text, uri="test://dd2", provider=provider, llm=llm)
     fid = r1["frame_ids"][0]
     try:
-        assert r2["frame_ids"] == [fid]
+        assert r2["frame_ids"] != [fid]
         assert llm.calls == 1
         assert len(list_memory_cards(db_conn, source_frame_id=fid)) == 1
     finally:

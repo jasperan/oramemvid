@@ -2,9 +2,9 @@ import hashlib
 import os
 import oracledb
 from oramemvid.embeddings import EmbeddingProvider
-from oramemvid.frames import create_frame, find_frame_by_content
+from oramemvid.ledger import Point, frame_visible, open_cursor, transaction
 from oramemvid.llm import LLMProvider
-from oramemvid.memory_cards import create_cards_from_llm
+from oramemvid.versions import Chunk, put_version
 
 
 def validate_chunking(chunk_size: int, chunk_overlap: int) -> None:
@@ -84,51 +84,58 @@ def _hash_file(file_path: str) -> str:
     return h.hexdigest()
 
 
+def _stored_file(cursor: oracledb.Cursor, filename: str, file_hash: str) -> dict | None:
+    """The newest version of a file, when it has these bytes and was not deleted since."""
+    cursor.execute(
+        f"""
+        SELECT doc_id, total_frames, file_hash,
+               (SELECT COUNT(*) FROM frames f WHERE f.doc_id = d.doc_id),
+               (SELECT MAX(f.commit_seq) FROM frames f
+                WHERE f.doc_id = d.doc_id AND {frame_visible('f', Point())})
+        FROM documents d WHERE filename = :filename
+        ORDER BY doc_id DESC FETCH FIRST 1 ROW ONLY
+        """,
+        {"filename": filename},
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    doc_id, total_frames, stored_hash, ever_written, commit_seq = row
+    if stored_hash != file_hash or (ever_written and commit_seq is None):
+        return None
+    return {"doc_id": doc_id, "total_frames": total_frames, "commit_seq": commit_seq}
+
+
 def ingest_file(
     conn: oracledb.Connection, file_path: str, provider: EmbeddingProvider,
     llm: LLMProvider | None = None, chunk_size: int = 512, chunk_overlap: int = 50,
     filename: str | None = None,
 ) -> dict:
+    """Store a file as one commit. A changed file with a known name replaces the earlier version."""
     validate_chunking(chunk_size, chunk_overlap)
     filename = os.path.basename(filename or file_path)
     ext = os.path.splitext(filename)[1].lstrip(".").lower()
     file_hash = _hash_file(file_path)
-    cursor = conn.cursor()
 
-    cursor.execute("SELECT doc_id, total_frames FROM documents WHERE file_hash = :hash", {"hash": file_hash})
-    existing = cursor.fetchone()
+    existing = _stored_file(open_cursor(conn), filename, file_hash)
     if existing:
-        return {"doc_id": existing[0], "filename": filename, "total_frames": existing[1], "skipped": True}
+        return {"filename": filename, **existing, "superseded": 0, "skipped": True}
 
-    text = extract_text(file_path)
-    chunks = chunk_text(text, chunk_size, chunk_overlap)
-
-    try:
-        doc_id_var = cursor.var(oracledb.NUMBER)
-        cursor.execute("""
-            INSERT INTO documents (filename, doc_type, file_hash)
-            VALUES (:filename, :doc_type, :hash) RETURNING doc_id INTO :doc_id
-        """, {"filename": filename, "doc_type": ext or "txt", "hash": file_hash, "doc_id": doc_id_var})
-        doc_id = int(doc_id_var.getvalue()[0])
-
-        frame_ids = []
-        for i, chunk in enumerate(chunks):
-            uri = f"file://{filename}/chunk/{i}"
-            is_new = find_frame_by_content(conn, chunk) is None
-            frame_id = create_frame(
-                conn=conn, uri=uri, content=chunk, provider=provider,
-                title=f"{filename} (chunk {i})", doc_id=doc_id, commit=False,
-            )
-            frame_ids.append(frame_id)
-            if is_new:
-                create_cards_from_llm(conn, llm, chunk, frame_id, commit=False)
-
-        cursor.execute("UPDATE documents SET total_frames = :count WHERE doc_id = :id", {"count": len(frame_ids), "id": doc_id})
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    return {"doc_id": doc_id, "filename": filename, "total_frames": len(frame_ids), "frame_ids": frame_ids, "skipped": False}
+    chunks = [
+        Chunk(uri=f"file://{filename}/chunk/{i}", title=f"{filename} (chunk {i})", content=content)
+        for i, content in enumerate(chunk_text(extract_text(file_path), chunk_size, chunk_overlap))
+    ]
+    with transaction(conn):
+        written = put_version(
+            conn, f"file://{filename}", chunks, provider, llm,
+            document={"filename": filename, "doc_type": ext or "txt", "file_hash": file_hash},
+        )
+    result = {
+        "doc_id": written.doc_id, "filename": filename, "total_frames": len(chunks),
+        "commit_seq": written.commit_seq, "superseded": written.superseded,
+        "skipped": not written.changed,
+    }
+    return {**result, "frame_ids": written.frame_ids} if written.changed else result
 
 
 def ingest_text(
@@ -136,23 +143,20 @@ def ingest_text(
     llm: LLMProvider | None = None, title: str | None = None,
     chunk_size: int = 512, chunk_overlap: int = 50,
 ) -> dict:
-    chunks = chunk_text(text, chunk_size, chunk_overlap)
-    frame_ids: list[int] = []
-    if not chunks:
-        return {"uri": uri, "total_frames": 0, "frame_ids": frame_ids}
-    try:
-        for i, chunk in enumerate(chunks):
-            chunk_uri = f"{uri}/chunk/{i}" if len(chunks) > 1 else uri
-            is_new = find_frame_by_content(conn, chunk) is None
-            frame_id = create_frame(
-                conn=conn, uri=chunk_uri, content=chunk, provider=provider,
-                title=title or f"text (chunk {i})", commit=False,
-            )
-            frame_ids.append(frame_id)
-            if is_new:
-                create_cards_from_llm(conn, llm, chunk, frame_id, commit=False)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    return {"uri": uri, "total_frames": len(frame_ids), "frame_ids": frame_ids}
+    """Store text at a URI as one commit, replacing as a whole what is current there."""
+    contents = chunk_text(text, chunk_size, chunk_overlap)
+    if not contents:
+        return {"uri": uri, "total_frames": 0, "frame_ids": []}
+    chunks = [
+        Chunk(
+            uri=f"{uri}/chunk/{i}" if len(contents) > 1 else uri,
+            title=title or f"text (chunk {i})", content=content,
+        )
+        for i, content in enumerate(contents)
+    ]
+    with transaction(conn):
+        written = put_version(conn, uri, chunks, provider, llm)
+    return {
+        "uri": uri, "total_frames": len(chunks), "frame_ids": written.frame_ids,
+        "commit_seq": written.commit_seq, "superseded": written.superseded,
+    }

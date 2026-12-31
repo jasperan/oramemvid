@@ -27,8 +27,12 @@ def get_entity_profile(
     *,
     include_expired: bool = False,
     max_sources: int = PROFILE_MAX_SOURCES,
+    as_of: int | str | None = None,
 ) -> dict:
     """Build a consolidated memory profile for a single entity.
+
+    With ``as_of``, the profile is what was known at that point, and expiry is
+    judged at that time.
 
     Returns a dict with:
 
@@ -41,11 +45,11 @@ def get_entity_profile(
     - ``sources``: up to ``max_sources`` source frames backing the cards
     """
     cards = list_memory_cards(
-        conn, entity=entity, limit=10000, include_expired=include_expired,
+        conn, entity=entity, limit=10000, include_expired=include_expired, as_of=as_of,
     )
 
-    total = count_memory_cards(conn, entity=entity, include_expired=True)
-    valid = count_memory_cards(conn, entity=entity, include_expired=False)
+    total = count_memory_cards(conn, entity=entity, include_expired=True, as_of=as_of)
+    valid = count_memory_cards(conn, entity=entity, include_expired=False, as_of=as_of)
     expired_count = max(0, total - valid)
 
     slots: dict[str, dict] = {}
@@ -108,6 +112,6 @@ def _detect_contradiction(values: list[dict]) -> bool:
     distinct: set[str] = set()
     for value in values:
         confidence = value["confidence"] if value["confidence"] is not None else 0.0
-        if confidence >= CONTRADICTION_CONFIDENCE_THRESHOLD:
+        if confidence >= CONTRADICTION_CONFIDENCE_THRESHOLD and value["value"] is not None:
             distinct.add(_normalize_value(value["value"]))
     return len(distinct) >= 2
