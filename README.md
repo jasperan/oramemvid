@@ -4,6 +4,10 @@ AI memory layer for agents, backed by Oracle Database. Inspired by [memvid](http
 
 Replaces memvid's custom `.mv2` binary format with Oracle AI Vector Search, Oracle Text, and in-database ONNX embeddings. Your data never needs to leave the database.
 
+[![Watch the 60-second film: when two cards disagree, it says so](docs/oramemvid-launch.jpg)](docs/oramemvid-launch.mp4)
+
+[Watch the 60-second film](docs/oramemvid-launch.mp4)
+
 ## Features
 
 - **Frame storage**: Append-only content chunks with SHA-256 deduplication
