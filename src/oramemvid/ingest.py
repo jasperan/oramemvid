@@ -4,7 +4,7 @@ import oracledb
 from oramemvid.embeddings import EmbeddingProvider
 from oramemvid.ledger import Point, frame_visible, open_cursor, transaction
 from oramemvid.llm import LLMProvider
-from oramemvid.versions import Chunk, put_version
+from oramemvid.versions import Chunk, fit_to_model, put_version
 
 
 def validate_chunking(chunk_size: int, chunk_overlap: int) -> None:
@@ -121,13 +121,15 @@ def ingest_file(
     if existing:
         return {"filename": filename, **existing, "superseded": 0, "skipped": True}
 
-    chunks = [
-        Chunk(uri=f"file://{filename}/chunk/{i}", title=f"{filename} (chunk {i})", content=content)
-        for i, content in enumerate(chunk_text(extract_text(file_path), chunk_size, chunk_overlap))
-    ]
+    texts = chunk_text(extract_text(file_path), chunk_size, chunk_overlap)
     with transaction(conn):
+        contents, prepared = fit_to_model(conn, texts, provider, llm, chunk_overlap)
+        chunks = [
+            Chunk(uri=f"file://{filename}/chunk/{i}", title=f"{filename} (chunk {i})", content=content)
+            for i, content in enumerate(contents)
+        ]
         written = put_version(
-            conn, f"file://{filename}", chunks, provider, llm,
+            conn, f"file://{filename}", chunks, provider, prepared,
             document={"filename": filename, "doc_type": ext or "txt", "file_hash": file_hash},
         )
     result = {
@@ -144,18 +146,19 @@ def ingest_text(
     chunk_size: int = 512, chunk_overlap: int = 50,
 ) -> dict:
     """Store text at a URI as one commit, replacing as a whole what is current there."""
-    contents = chunk_text(text, chunk_size, chunk_overlap)
-    if not contents:
+    texts = chunk_text(text, chunk_size, chunk_overlap)
+    if not texts:
         return {"uri": uri, "total_frames": 0, "frame_ids": []}
-    chunks = [
-        Chunk(
-            uri=f"{uri}/chunk/{i}" if len(contents) > 1 else uri,
-            title=title or f"text (chunk {i})", content=content,
-        )
-        for i, content in enumerate(contents)
-    ]
     with transaction(conn):
-        written = put_version(conn, uri, chunks, provider, llm)
+        contents, prepared = fit_to_model(conn, texts, provider, llm, chunk_overlap)
+        chunks = [
+            Chunk(
+                uri=f"{uri}/chunk/{i}" if len(contents) > 1 else uri,
+                title=title or f"text (chunk {i})", content=content,
+            )
+            for i, content in enumerate(contents)
+        ]
+        written = put_version(conn, uri, chunks, provider, prepared)
     return {
         "uri": uri, "total_frames": len(chunks), "frame_ids": written.frame_ids,
         "commit_seq": written.commit_seq, "superseded": written.superseded,

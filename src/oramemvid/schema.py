@@ -50,6 +50,7 @@ def _create_payloads(cursor: oracledb.Cursor, ts: str, dims: int, compress: bool
             content_hash  VARCHAR2(64) NOT NULL,
             content       CLOB,
             embedding     VECTOR({dims}, FLOAT32),
+            embedding_parts NUMBER DEFAULT 1 NOT NULL,
             purge_seq     NUMBER REFERENCES commits(commit_seq),
             live_hash     VARCHAR2(64) GENERATED ALWAYS AS
                 (CASE WHEN purge_seq IS NULL THEN content_hash END) VIRTUAL,
@@ -149,7 +150,7 @@ def _create_guards(cursor: oracledb.Cursor) -> None:
         BEFORE UPDATE OR DELETE ON payloads FOR EACH ROW
         BEGIN
             IF DELETING OR UPDATING('PAYLOAD_ID') OR UPDATING('CONTENT_HASH')
-               OR :OLD.purge_seq IS NOT NULL OR :NEW.purge_seq IS NULL
+               OR UPDATING('EMBEDDING_PARTS') OR :OLD.purge_seq IS NOT NULL OR :NEW.purge_seq IS NULL
                OR :NEW.content IS NOT NULL OR :NEW.embedding IS NOT NULL THEN
                 RAISE_APPLICATION_ERROR(-20100, 'payloads are append-only: use purge_frame to erase one');
             END IF;
