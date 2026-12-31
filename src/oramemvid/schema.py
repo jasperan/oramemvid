@@ -92,7 +92,7 @@ def _create_tables(cursor: oracledb.Cursor, ts: str, dims: int, compress: bool) 
             commit_seq    NUMBER NOT NULL REFERENCES commits(commit_seq),
             uri           VARCHAR2(1000) NOT NULL,
             title         VARCHAR2(500),
-            tags          CLOB CHECK (tags IS JSON),
+            tags          CLOB,
             source_uri    VARCHAR2(1000) NOT NULL,
             chunk_index   NUMBER NOT NULL,
             doc_id        NUMBER REFERENCES documents(doc_id),
