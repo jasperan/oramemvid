@@ -18,7 +18,7 @@ _TEXT_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _TAG_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _ORACLE_TEXT_TOKEN_LIMIT = 32
 _ORACLE_TEXT_OPERATORS = {"AND", "OR", "NOT", "ACCUM", "NEAR", "WITHIN"}
-_VECTOR_CANDIDATES = (200, 2000)
+_VECTOR_CANDIDATES = 2000
 TEXT_SEARCH_MODES = {"auto", "oracle_text", "degraded_lob"}
 _HIT_FIELDS = (
     "frame_id", "uri", "title", "content", "content_hash", "created_at", "score",
@@ -203,9 +203,9 @@ def search_vector(
     params: dict = {"top_k": top_k, "query_vec": query_vector, **point.binds, **filter_params}
 
     # The index gives the nearest payloads, whatever their frames are now. When top_k of them are
-    # visible, nothing nearer was missed. Replaced frames or a narrow filter can leave fewer, and
-    # then more candidates are taken, and in the end all payloads.
-    for candidates in (*(max(n, 2 * top_k) for n in _VECTOR_CANDIDATES), None):
+    # visible, nothing nearer was left out. Replaced frames or a narrow filter can leave fewer, and
+    # then all payloads are compared. Asking for many also makes the index search more thorough.
+    for candidates in (max(_VECTOR_CANDIDATES, 2 * top_k), None):
         nearest = f"ORDER BY distance FETCH APPROX FIRST {candidates} ROWS ONLY" if candidates else ""
         cursor.execute(f"""
             SELECT f.frame_id, f.uri, f.title, p.content, f.content_hash, f.created_at,
