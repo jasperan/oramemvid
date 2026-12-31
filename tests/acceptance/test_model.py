@@ -17,7 +17,7 @@ from oramemvid.memory_cards import create_memory_card, delete_expired_cards, del
 from oramemvid.timeline import diff, get_history, verify
 
 from .support import (
-    MODES, cards, commits, db_now, doc_uri, expected, found, frame_ids, frames, head, instant,
+    cards, commits, db_now, doc_uri, expected, found, frame_ids, frames, head, instant,
     profile_values, stored,
 )
 
@@ -178,8 +178,8 @@ def _check_diff(history: History, old: int, new: int) -> None:
     outgoing = set().union(*map(frame_ids, result["removed"]), *(s["old_frame_ids"] for s in result["superseded"]))
     incoming = set().union(*map(frame_ids, result["added"]), *(s["new_frame_ids"] for s in result["superseded"]))
     where = f"diff({old}, {new}) = {result} log={history.log}"
-    assert before - after == outgoing & (before | after), where
-    assert after - before == incoming & (before | after), where
+    assert outgoing - incoming == before - after, where
+    assert incoming - outgoing == after - before, where
 
 
 @pytest.mark.parametrize("seed", SEEDS)

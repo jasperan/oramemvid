@@ -10,7 +10,7 @@ from oramemvid.ingest import ingest_text
 from oramemvid.memory_cards import list_memory_cards
 from oramemvid.timeline import resolve_as_of
 
-from .support import MODES, committed_at, expected, found, head, search, stored
+from .support import MODES, committed_at, expected, found, frames, head, search, stored
 
 pytestmark = pytest.mark.oracle
 
@@ -33,6 +33,13 @@ def test_none_and_the_latest_commit_are_the_same_memory(conn, ns, two_versions):
     _, _, new = two_versions
     assert resolve_as_of(conn, new) == new
     assert stored(conn, ns, None) == stored(conn, ns, new)
+
+
+def test_a_rewound_list_does_not_mention_what_came_later(conn, ns, two_versions):
+    _, old, new = two_versions
+    [then], [now] = frames(conn, ns, old), frames(conn, ns, new)
+    assert (then["status"], then["superseded_by"]) == ("current", None)
+    assert (now["status"], now["supersedes"]) == ("current", then["frame_id"])
 
 
 def test_a_commit_number_may_arrive_as_text(conn, two_versions):
