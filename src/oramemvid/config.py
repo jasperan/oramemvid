@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     allowed_upload_extensions: str = ".txt,.pdf,.docx,.xlsx,.pptx"
     require_oracle_text: bool = False
     require_vector_index: bool = False
+    compress_payloads: bool = True
 
     model_config = {"env_prefix": "ORAMEMVID_", "env_file": ".env"}
 

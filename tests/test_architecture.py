@@ -10,7 +10,7 @@ from typing import get_args
 
 import pytest
 
-from oramemvid import db
+from oramemvid import db, schema
 from oramemvid.config import Settings
 from oramemvid.embeddings import EmbeddingProvider, get_embedding_provider
 from oramemvid.llm import EXTRACTION_PROMPT
@@ -44,11 +44,15 @@ def _words(text: str) -> set[str]:
 
 
 def test_memory_card_kinds_agree_between_code_schema_and_prompt():
-    recorder = _DdlRecorder()
-    db._apply_v1(recorder, "USERS")
-    check = re.search(r"kind\s+IN\s*\(([^)]*)\)", " ".join(recorder.statements))
-    assert check, "memory_cards kind CHECK constraint not found in the schema DDL"
-    assert _words(check.group(1)) == VALID_KINDS, "schema CHECK constraint drifted from VALID_KINDS"
+    for apply in (
+        lambda recorder: db._apply_v1(recorder, "USERS"),
+        lambda recorder: schema._create_tables(recorder, "USERS", db.EMBEDDING_DIMS, compress=True),
+    ):
+        recorder = _DdlRecorder()
+        apply(recorder)
+        check = re.search(r"kind\s+IN\s*\(([^)]*)\)", " ".join(recorder.statements))
+        assert check, "memory_cards kind CHECK constraint not found in the schema DDL"
+        assert _words(check.group(1)) == VALID_KINDS, "schema CHECK constraint drifted from VALID_KINDS"
 
     prompt = re.search(r"- kind: one of ([^\n]+)", EXTRACTION_PROMPT)
     assert prompt, "kind list not found in EXTRACTION_PROMPT"
