@@ -19,7 +19,7 @@ def crowd(schema):
     ns, provider = "crowdedtopk", WordEmbedding()
     query = f"{ns} harbour"
     with schema.connect() as conn:
-        plain = {f"{ns}://plain/{n}": f"{ns} harbour note{n} " + "filler " * 12 for n in range(KEPT)}
+        plain = {f"{ns}://plain/{n}": f"{ns} harbour note{n} filler" for n in range(KEPT)}
         for uri, text in plain.items():
             early = ingest_text(conn, text, uri, provider)["commit_seq"]
         for n in range(CROWD):
