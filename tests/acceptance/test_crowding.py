@@ -27,7 +27,7 @@ def crowd(schema):
         for n in range(CROWD // 3):
             result = ingest_text(conn, f"{ns} harbour d{n}", f"{ns}://deleted/{n}", provider)
             delete_frame(conn, result["frame_ids"][0])
-        ingest_text(conn, f"{ns} moved inland", f"{ns}://revised", provider)
+        ingest_text(conn, "moved inland", f"{ns}://revised", provider)
     return query, provider, set(plain), early
 
 

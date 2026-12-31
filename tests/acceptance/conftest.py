@@ -37,6 +37,20 @@ class Schema:
             conn.call_timeout = 0
             self.pool.release(conn)
 
+    @contextmanager
+    def new_session(self):
+        """A session outside the pool, with no statements prepared before."""
+        conn = oracledb.connect(
+            user=self.settings.oracle_user, password=self.settings.oracle_password,
+            dsn=self.settings.oracle_dsn,
+        )
+        conn.call_timeout = _CALL_TIMEOUT_MS
+        try:
+            yield conn
+        finally:
+            conn.rollback()
+            conn.close()
+
 
 def _connect_or_skip(settings: Settings, user: str, password: str) -> oracledb.Connection:
     try:

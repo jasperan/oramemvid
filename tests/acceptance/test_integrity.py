@@ -74,8 +74,8 @@ def history(private_schema):
 
 
 @pytest.fixture
-def unguarded(history):
-    """The same history for someone who owns the schema and turned its guards off."""
+def unguarded(private_schema, history):
+    """The same history for an owner who disabled the triggers and rebuilt immutable tables as plain ones."""
     cursor = history.cursor()
     for table in _tables(history):
         cursor.execute(f'ALTER TABLE "{table}" DISABLE ALL TRIGGERS')
@@ -83,10 +83,18 @@ def unguarded(history):
         "SELECT table_name, constraint_name FROM user_constraints "
         "WHERE constraint_type = 'R' AND status = 'ENABLED'"
     )
-    for table, constraint in cursor.fetchall():
+    own = set(_tables(history))
+    for table, constraint in [row for row in cursor.fetchall() if row[0] in own]:
         cursor.execute(f'ALTER TABLE "{table}" DISABLE CONSTRAINT "{constraint}"')
-    assert verify(history)["ok"]
-    return history
+    for view in ("user_immutable_tables", "user_blockchain_tables"):
+        cursor.execute(f"SELECT table_name FROM {view}")
+        for (table,) in cursor.fetchall():
+            cursor.execute(f'CREATE TABLE plain_copy AS SELECT * FROM "{table}"')
+            cursor.execute(f'DROP TABLE "{table}" CASCADE CONSTRAINTS PURGE')
+            cursor.execute(f'ALTER TABLE plain_copy RENAME TO "{table}"')
+    with private_schema.new_session() as conn:
+        assert verify(conn)["ok"], verify(conn)
+        yield conn
 
 
 def _accepted(conn, statement: str, **binds) -> bool:
@@ -120,6 +128,21 @@ def test_verify_counts_what_it_checked(history):
     assert result["payloads_checked"] >= 8
     assert result["purged"] == 0
     assert result["first_error"] is None
+
+
+def test_open_sessions_read_the_same_after_routine_maintenance(private_schema, history):
+    """Oracle gathers statistics by itself, which makes open sessions parse their queries again."""
+    def read():
+        listed = frames(history, "t://")
+        return listed, [get_frame(history, f["frame_id"]) for f in listed], verify(history)
+
+    before = read()
+    assert read() == before
+    with private_schema.new_session() as other:
+        other.cursor().execute(
+            "BEGIN DBMS_STATS.GATHER_SCHEMA_STATS(user, no_invalidate => FALSE); END;"
+        )
+    assert read() == before
 
 
 def test_the_database_refuses_direct_changes(history):
@@ -197,7 +220,7 @@ def test_verify_notices_a_row_slipped_into_an_old_commit(unguarded):
             "ON cc.constraint_name = c.constraint_name "
             "WHERE c.constraint_type = 'P' AND c.table_name = :name", {"name": table},
         )
-        key = {name for (name,) in cursor.fetchall()}
+        key = {name for (name,) in cursor.fetchall()} or {next(iter(columns))}
         cursor.execute(
             "SELECT column_name FROM user_tab_identity_cols WHERE table_name = :name "
             "AND generation_type = 'ALWAYS'", {"name": table},
@@ -218,22 +241,45 @@ def test_verify_notices_a_row_slipped_into_an_old_commit(unguarded):
     assert not missed
 
 
+def test_verify_notices_a_commit_inserted_past_the_head(history):
+    """No guard has to be turned off for this one: append-only tables accept an INSERT."""
+    def copy(table: str, where: str, **changes) -> bool:
+        names = [name for name, _ in _columns(history, table)]
+        values = [changes.get(name, f'"{name}"') for name in names]
+        quoted = ", ".join(f'"{name}"' for name in names)
+        return _accepted(
+            history, f'INSERT INTO "{table}" ({quoted}) SELECT {", ".join(values)} FROM "{table}" WHERE {where}',
+        )
+
+    latest, last = head(history), frames(history, "t://last")[0]["frame_id"]
+    copied = copy(
+        "COMMITS", f"commit_seq = {latest}",
+        COMMIT_SEQ=str(latest + 1), COMMITTED_AT="committed_at + INTERVAL '1' SECOND",
+    ) and copy(
+        "FRAMES", f"frame_id = {last}", FRAME_ID="1000000", COMMIT_SEQ=str(latest + 1),
+        URI="'t://forged'", SOURCE_URI="'t://forged'", SUPERSEDES="NULL",
+    )
+    assert copied, "the forged rows no longer fit the schema, so this test proves nothing"
+    visible = [f["uri"] for f in frames(history, "t://forged")]
+    result = verify(history)
+    history.rollback()
+    assert not result["ok"], f"forged and visible now: {visible}"
+
+
 def test_verify_reports_the_first_broken_link(unguarded):
     """With two broken places the report names the earlier one."""
-    table = next(
-        name for name in _history_tables(unguarded)
-        if {"FRAME_ID", "COMMIT_SEQ", "TITLE"} <= set(dict(_columns(unguarded, name)))
-    )
-    rename = f'UPDATE "{table}" SET title = \'forged\' WHERE frame_id = :id'
-    ids = [f["frame_id"] for c in commits(unguarded) for f in c["frames"]]
-    assert _accepted(unguarded, rename, id=ids[1])
-    early = verify(unguarded)["first_error"]
-    assert _accepted(unguarded, rename, id=ids[-1])
-    both = verify(unguarded)["first_error"]
-    unguarded.rollback()
-    assert _accepted(unguarded, rename, id=ids[-1])
-    late = verify(unguarded)["first_error"]
-    unguarded.rollback()
+    def break_commit(commit_seq: int) -> bool:
+        return _accepted(
+            unguarded, "UPDATE frames SET title = 'forged' WHERE commit_seq = :seq", seq=commit_seq,
+        )
+
+    seqs = [c["commit_seq"] for c in commits(unguarded) if any(f["op"] == "put" for f in c["frames"])]
+    errors = []
+    for broken in ([seqs[1]], [seqs[-1]], [seqs[-1], seqs[1]]):
+        assert all(break_commit(seq) for seq in broken)
+        errors.append(verify(unguarded)["first_error"])
+        unguarded.rollback()
+    early, late, both = errors
     assert early and late and early != late
     assert both == early
 
