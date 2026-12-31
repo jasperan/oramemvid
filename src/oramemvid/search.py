@@ -1,10 +1,9 @@
-import array
 import re
 from typing import Any
 
 import oracledb
 
-from oramemvid.embeddings import EmbeddingProvider
+from oramemvid.embeddings import EmbeddingProvider, embed_any_length
 from oramemvid.ledger import (
     Point,
     card_visible,
@@ -19,6 +18,7 @@ _TEXT_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _TAG_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _ORACLE_TEXT_TOKEN_LIMIT = 32
 _ORACLE_TEXT_OPERATORS = {"AND", "OR", "NOT", "ACCUM", "NEAR", "WITHIN"}
+_VECTOR_CANDIDATES = (200, 2000)
 TEXT_SEARCH_MODES = {"auto", "oracle_text", "degraded_lob"}
 _HIT_FIELDS = (
     "frame_id", "uri", "title", "content", "content_hash", "created_at", "score",
@@ -199,27 +199,26 @@ def search_vector(
         time_from=time_from, time_to=time_to, tags=tags,
         entity=entity, kind=kind, point=point,
     )
-    params: dict = {"top_k": top_k, **point.binds, **filter_params}
+    query_vector, _ = embed_any_length(conn, provider, query)
+    params: dict = {"top_k": top_k, "query_vec": query_vector, **point.binds, **filter_params}
 
-    if provider.is_in_database:
-        params["query"] = query
-        query_vector = provider.sql_fragment(":query")
-    else:
-        params["query_vec"] = array.array('f', provider.embed(query))
-        query_vector = ":query_vec"
-
-    # Visibility is part of this statement, not applied to its result: replaced frames would
-    # otherwise take the places of current ones. The index may still return too few rows for a
-    # narrow filter, so a short answer is computed again without it.
-    for fetch in ("FETCH", "FETCH EXACT"):
+    # The index gives the nearest payloads, whatever their frames are now. When top_k of them are
+    # visible, nothing nearer was missed. Replaced frames or a narrow filter can leave fewer, and
+    # then more candidates are taken, and in the end all payloads.
+    for candidates in (*(max(n, 2 * top_k) for n in _VECTOR_CANDIDATES), None):
+        nearest = f"ORDER BY distance FETCH APPROX FIRST {candidates} ROWS ONLY" if candidates else ""
         cursor.execute(f"""
             SELECT f.frame_id, f.uri, f.title, p.content, f.content_hash, f.created_at,
-                   VECTOR_DISTANCE(p.embedding, {query_vector}, COSINE) AS distance,
-                   f.commit_seq, f.supersedes, f.checksum
-            FROM payloads p JOIN frames f ON f.payload_id = p.payload_id
-            WHERE p.embedding IS NOT NULL AND {frame_visible('f', point)} {filter_sql}
-            ORDER BY distance ASC
-            {fetch} FIRST :top_k ROWS ONLY
+                   near.distance, f.commit_seq, f.supersedes, f.checksum
+            FROM (
+                SELECT payload_id, VECTOR_DISTANCE(embedding, :query_vec, COSINE) AS distance
+                FROM payloads {nearest}
+            ) near
+            JOIN payloads p ON p.payload_id = near.payload_id
+            JOIN frames f ON f.payload_id = p.payload_id
+            WHERE p.purge_seq IS NULL AND {frame_visible('f', point)} {filter_sql}
+            ORDER BY near.distance, f.frame_id DESC
+            FETCH EXACT FIRST :top_k ROWS ONLY
         """, params)
         rows = cursor.fetchall()
         if len(rows) >= top_k:

@@ -230,8 +230,14 @@ def verify(conn: oracledb.Connection) -> dict:
     newest commit: keep its checksum elsewhere to prove later that history was not rewritten whole.
     """
     head_cursor = open_cursor(conn)
-    head_cursor.execute("SELECT commit_seq, checksum FROM timeline_head")
-    head_seq, head_checksum = head_cursor.fetchone()
+    head_cursor.execute("""
+        SELECT commit_seq, checksum, GREATEST(
+            commit_seq, (SELECT NVL(MAX(commit_seq), 0) FROM commits),
+            (SELECT NVL(MAX(commit_seq), 0) FROM frames),
+            (SELECT NVL(MAX(commit_seq), 0) FROM memory_cards)
+        ) FROM timeline_head
+    """)
+    head_seq, head_checksum, last_seq = head_cursor.fetchone()
     payloads_checked, purged, broken = _check_payloads(open_cursor(conn))
     result = {
         "ok": False, "commits_checked": 0, "frames_checked": 0, "cards_checked": 0,
@@ -300,6 +306,8 @@ def verify(conn: oracledb.Connection) -> dict:
 
     if (previous["commit_seq"], previous["checksum"]) != (head_seq, head_checksum):
         return fail("the newest commit is not the head of the timeline", commit_seq=head_seq)
+    if last_seq != head_seq:
+        return fail("rows were added past the head of the timeline", commit_seq=last_seq)
     for payload_id, reason in broken.items():
         return fail(f"payload {payload_id} {reason}", payload_id=payload_id)
     head_cursor.execute("""

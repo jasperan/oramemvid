@@ -238,7 +238,7 @@ def _ensure_optional_indexes(cursor) -> dict[str, str]:
             run_ddl(cursor, """
                 CREATE INDEX payloads_content_idx ON payloads(content)
                     INDEXTYPE IS CTXSYS.CONTEXT
-                    PARAMETERS ('SYNC (ON COMMIT)')
+                    PARAMETERS ('SYNC (ON COMMIT) OPTIMIZE (AUTO_DAILY)')
             """)
         except oracledb.DatabaseError as exc:
             reasons["oracle_text"] = (

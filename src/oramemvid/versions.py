@@ -6,11 +6,18 @@ from dataclasses import dataclass, field
 
 import oracledb
 
-from oramemvid.embeddings import EmbeddingProvider
+from oramemvid.embeddings import (
+    EmbeddingProvider,
+    TextTooLongError,
+    embed_any_length,
+    embed_text,
+    split_in_two,
+)
 from oramemvid.ledger import (
     Head,
     Point,
     frame_visible,
+    insert_rows,
     lock_head,
     next_ids,
     open_cursor,
@@ -35,9 +42,12 @@ class Chunk:
 
 @dataclass
 class Prepared:
-    """Slow work done before the head is locked, by content hash."""
+    """Slow work done before the head is locked, by content hash.
 
-    embeddings: dict[str, array.array] = field(default_factory=dict)
+    An embedding comes with the number of parts it is the mean of.
+    """
+
+    embeddings: dict[str, tuple[array.array, int]] = field(default_factory=dict)
     cards: dict[str, list[dict]] = field(default_factory=dict)
 
 
@@ -50,16 +60,22 @@ class Written:
     changed: bool
 
 
-def _find_payloads(cursor: oracledb.Cursor, hashes: list[str]) -> dict[str, int]:
-    """Map each content hash that is stored, and not purged, to its payload_id."""
+def _find_payloads(
+    cursor: oracledb.Cursor, hashes: list[str], *, in_one_part: bool = False,
+) -> dict[str, int]:
+    """Map each content hash that is stored, and not purged, to its payload_id.
+
+    With ``in_one_part``, only texts the embedding model took as a whole.
+    """
     found: dict[str, int] = {}
     unique = list(dict.fromkeys(hashes))
     for start in range(0, len(unique), _LOOKUP_BATCH):
         cursor.execute(
-            """
+            f"""
             SELECT /*+ LEADING(j) USE_NL(p) */ p.live_hash, p.payload_id
             FROM JSON_TABLE(:hashes, '$[*]' COLUMNS (h VARCHAR2(64) PATH '$')) j
             JOIN payloads p ON p.live_hash = j.h
+            {'WHERE p.embedding_parts = 1' if in_one_part else ''}
             """,
             {"hashes": json.dumps(unique[start:start + _LOOKUP_BATCH])},
         )
@@ -68,28 +84,44 @@ def _find_payloads(cursor: oracledb.Cursor, hashes: list[str]) -> dict[str, int]
     return found
 
 
-def _embed(conn: oracledb.Connection, provider: EmbeddingProvider, content: str) -> array.array:
-    if not provider.is_in_database:
-        # Oracle VECTOR columns need array.array('f', ...) for proper binding
-        return array.array("f", provider.embed(content))
-    cursor = open_cursor(conn)
-    cursor.setinputsizes(content=oracledb.DB_TYPE_CLOB)
-    cursor.execute(f"SELECT {provider.sql_fragment(':content')} FROM dual", {"content": content})
-    return cursor.fetchone()[0]
-
-
 def _prepare(
     conn: oracledb.Connection, contents: dict[str, str], provider: EmbeddingProvider,
-    llm: LLMProvider | None,
 ) -> Prepared:
-    """Embed new contents and extract their cards. Text that is already stored has both."""
+    """Embed the contents that are not stored yet, each as one text."""
     known = _find_payloads(open_cursor(conn), list(contents))
+    return Prepared(embeddings={
+        content_hash: embed_any_length(conn, provider, content)
+        for content_hash, content in contents.items() if content_hash not in known
+    })
+
+
+def fit_to_model(
+    conn: oracledb.Connection, texts: list[str], provider: EmbeddingProvider,
+    llm: LLMProvider | None = None, overlap: int = 0,
+) -> tuple[list[str], Prepared]:
+    """Halve each text until the embedding model takes every piece, and embed the new ones.
+
+    The model itself is asked, so no tokenizer is needed and the same texts always give the same
+    pieces. A piece that is stored was taken before and is not embedded again.
+    """
     prepared = Prepared()
-    for content_hash, content in contents.items():
-        if content_hash not in known:
-            prepared.embeddings[content_hash] = _embed(conn, provider, content)
-            prepared.cards[content_hash] = cards_from_llm(llm, content)
-    return prepared
+    pieces, unseen = texts, set(texts)
+    while unseen:
+        hashes = {sha256_text(text): text for text in pieces if text in unseen}
+        known = _find_payloads(open_cursor(conn), list(hashes), in_one_part=True)
+        halves: dict[str, list[str]] = {}
+        for content_hash, text in hashes.items():
+            if content_hash in known or content_hash in prepared.embeddings:
+                continue
+            try:
+                prepared.embeddings[content_hash] = embed_text(conn, provider, text), 1
+            except TextTooLongError:
+                halves[text] = split_in_two(text, overlap)
+            else:
+                prepared.cards[content_hash] = cards_from_llm(llm, text)
+        pieces = [piece for text in pieces for piece in halves.get(text, (text,))]
+        unseen = {piece for pair in halves.values() for piece in pair}
+    return pieces, prepared
 
 
 def _store_payloads(
@@ -103,20 +135,20 @@ def _store_payloads(
     cursor = open_cursor(conn)
     payload_ids = _find_payloads(cursor, list(contents))
     missing = [content_hash for content_hash in contents if content_hash not in payload_ids]
-    rows = [
-        {
-            "payload_id": payload_id, "content_hash": content_hash, "content": contents[content_hash],
-            "embedding": prepared.embeddings.get(content_hash)
-            or _embed(conn, provider, contents[content_hash]),
-        }
-        for payload_id, content_hash in zip(next_ids(cursor, "payloads_seq", len(missing)), missing)
-    ]
-    if rows:
-        cursor.executemany(
-            "INSERT INTO payloads (payload_id, content_hash, content, embedding) "
-            "VALUES (:payload_id, :content_hash, :content, :embedding)",
-            rows,
+    rows = []
+    for payload_id, content_hash in zip(next_ids(cursor, "payloads_seq", len(missing)), missing):
+        content = contents[content_hash]
+        embedding, parts = (
+            prepared.embeddings.get(content_hash) or embed_any_length(conn, provider, content)
         )
+        rows.append({
+            "payload_id": payload_id, "content_hash": content_hash, "content": content,
+            "embedding": embedding, "embedding_parts": parts,
+        })
+    insert_rows(
+        cursor, "payloads",
+        ("payload_id", "content_hash", "content", "embedding", "embedding_parts"), rows,
+    )
     return payload_ids | {row["content_hash"]: row["payload_id"] for row in rows}, set(missing)
 
 
@@ -161,7 +193,7 @@ def _add_document(cursor: oracledb.Cursor, document: dict, total_frames: int) ->
 
 def put_version(
     conn: oracledb.Connection, uri: str, chunks: list[Chunk], provider: EmbeddingProvider,
-    llm: LLMProvider | None = None, *, doc_id: int | None = None, document: dict | None = None,
+    prepared: Prepared | None = None, *, doc_id: int | None = None, document: dict | None = None,
 ) -> Written:
     """Make ``chunks`` the current text at ``uri``, replacing what is there as a whole.
 
@@ -174,7 +206,8 @@ def put_version(
     """
     contents = {sha256_text(chunk.content): chunk.content for chunk in chunks}
     hashes = [sha256_text(chunk.content) for chunk in chunks]
-    prepared = _prepare(conn, contents, provider, llm)
+    if prepared is None:
+        prepared = _prepare(conn, contents, provider)
 
     cursor = open_cursor(conn)
     head = lock_head(cursor)

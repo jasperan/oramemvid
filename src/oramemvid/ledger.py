@@ -17,6 +17,7 @@ GENESIS_CHECKSUM = "0" * 64
 UTC_NOW = "CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS TIMESTAMP)"
 _TICK = timedelta(microseconds=1)
 _BEGINNING = datetime(1, 1, 1)
+_INSERT_BATCH = 500
 
 FRAME_COLUMNS = (
     "frame_id", "commit_seq", "uri", "title", "tags", "source_uri", "chunk_index", "doc_id",
@@ -155,15 +156,17 @@ def seal_commit(
     return commit
 
 
-def _insert(cursor: oracledb.Cursor, table: str, columns: tuple[str, ...], rows: list[dict]) -> None:
-    if rows:
+def insert_rows(
+    cursor: oracledb.Cursor, table: str, columns: tuple[str, ...], rows: list[dict],
+) -> None:
+    for start in range(0, len(rows), _INSERT_BATCH):
         cursor.setinputsizes(**{
             name: oracledb.DB_TYPE_TIMESTAMP for name in columns if name.endswith("_at")
         })
         cursor.executemany(
             f"INSERT INTO {table} ({', '.join(columns)}) "
             f"VALUES ({', '.join(f':{name}' for name in columns)})",
-            [{name: row[name] for name in columns} for row in rows],
+            [{name: row[name] for name in columns} for row in rows[start:start + _INSERT_BATCH]],
         )
 
 
@@ -171,9 +174,9 @@ def store_commits(
     cursor: oracledb.Cursor, commits: list[dict], frames: list[dict] = (), cards: list[dict] = (),
 ) -> None:
     """Insert sealed commits with their rows and move the head to the last one."""
-    _insert(cursor, "commits", COMMIT_COLUMNS, commits)
-    _insert(cursor, "frames", (*FRAME_COLUMNS, "checksum"), frames)
-    _insert(cursor, "memory_cards", (*CARD_COLUMNS, "card_value", "checksum"), cards)
+    insert_rows(cursor, "commits", COMMIT_COLUMNS, commits)
+    insert_rows(cursor, "frames", (*FRAME_COLUMNS, "checksum"), frames)
+    insert_rows(cursor, "memory_cards", (*CARD_COLUMNS, "card_value", "checksum"), cards)
     last = commits[-1]
     cursor.execute(
         "UPDATE timeline_head SET commit_seq = :seq, checksum = :checksum, committed_at = :at",
