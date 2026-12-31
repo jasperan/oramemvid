@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>oramemvid: agent memory that flags its own conflicts</title>
+  <meta name="description" content="A memory layer for AI agents, stored in Oracle Database. Every fact keeps its confidence, and recall tells you when two facts disagree. MCP server, REST API and Python.">
+  <meta name="theme-color" content="#005640">
+  <link rel="canonical" href="https://jasperan.github.io/oramemvid/">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="oramemvid: agent memory that flags its own conflicts">
+  <meta property="og:description" content="A memory layer for AI agents, stored in Oracle Database. Recall tells you when two facts disagree.">
+  <meta property="og:url" content="https://jasperan.github.io/oramemvid/">
+  <meta property="og:image" content="https://jasperan.github.io/oramemvid/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Two green road signs give different regions for checkout-api, with a yellow warning sign between them reading contradiction true.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="preload" href="fonts/overpass-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="bar">
+    <a class="name" href="./">oramemvid</a>
+    <nav aria-label="Page">
+      <a class="wide" href="#search">Search</a>
+      <a class="wide" href="#fit">Is it for you?</a>
+      <a href="#run">Run it</a>
+      <a href="https://github.com/jasperan/oramemvid">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="title">
+      <h1 id="title">Agent memory that flags its own conflicts</h1>
+      <div class="offer">
+        <p>oramemvid stores what your AI agent learns in Oracle Database. Each fact keeps a confidence, and can carry its source and an end date. When two facts disagree, recall returns both and says so.</p>
+        <div class="start">
+          <div class="cmd"><pre tabindex="0"><code>git clone <span class="keep">https://github.com/</span><wbr><span class="keep">jasperan/oramemvid</span></code></pre><button type="button" class="copy">Copy</button></div>
+          <p><a href="#run">See the steps to run it</a></p>
+        </div>
+      </div>
+
+      <div class="junction" id="junction">
+        <div class="signs">
+          <article class="sign left" id="sign-frankfurt">
+            <p class="tab"><span class="rank">Ranked first</span></p>
+            <svg class="arrow" viewBox="0 0 64 64" aria-hidden="true"><path d="M30 6 4 32l26 26V41h30V23H30z"/></svg>
+            <div>
+              <p class="value"><span>checkout-api region</span> eu-frankfurt-1</p>
+              <p>From the Migration log<span class="conf">confidence <b>0.95</b></span></p>
+            </div>
+          </article>
+          <div class="warning"><p><span>contradiction</span> <b id="flag">true</b></p></div>
+          <article class="sign right" id="sign-ashburn">
+            <p class="tab"><span class="rank">Ranked second</span></p>
+            <svg class="arrow" viewBox="0 0 64 64" aria-hidden="true"><path d="M30 6 4 32l26 26V41h30V23H30z"/></svg>
+            <div>
+              <p class="value"><span>checkout-api region</span> us-ashburn-1</p>
+              <p>From the Runbook<span class="conf">confidence <b>0.70</b></span></p>
+            </div>
+          </article>
+        </div>
+        <div class="control" hidden>
+          <label for="confidence">Confidence of the Runbook fact</label>
+          <input id="confidence" type="range" min="0" max="1" step="0.05" value="0.7" aria-describedby="why">
+        </div>
+        <p class="why" id="why" aria-live="polite">Both values have a confidence of 0.50 or more, so recall flags the slot.</p>
+      </div>
+    </section>
+
+    <section class="recall" aria-labelledby="recall-title">
+      <div class="intro">
+        <h2 id="recall-title">Ask about an entity and get every side</h2>
+        <p>A memory card is one fact: an entity, a slot and a value. Recall groups an entity’s cards by slot and puts the most confident value first.</p>
+        <dl>
+          <div><dt>confidence</dt><dd>Sorts the values. Two different values at 0.50 or more make a contradiction.</dd></div>
+          <div><dt>source_frame_id</dt><dd>Points to the stored text behind the fact.</dd></div>
+          <div><dt>expires_at</dt><dd>After this time, recall leaves the card out unless you ask for it.</dd></div>
+        </dl>
+      </div>
+      <div class="output">
+        <div class="cmd"><pre tabindex="0"><code>curl <span class="keep">"http://localhost:8000</span><wbr><span class="keep">/memory/profile</span><wbr><span class="keep">?entity=checkout-api"</span></code></pre><button type="button" class="copy">Copy</button></div>
+        <p>The <code>region</code> slot in the response:</p>
+        <pre tabindex="0"><code>{
+  "slot": "region",
+  "values": [
+    {
+      "card_id": 2,
+      "value": "eu-frankfurt-1",
+      "kind": "Fact",
+      "confidence": 0.95,
+      "created_at": "2026-12-31T06:39:46.628110",
+      "expires_at": null,
+      "source_frame_id": 2
+    },
+    {
+      "card_id": 1,
+      "value": "us-ashburn-1",
+      "kind": "Fact",
+      "confidence": 0.7,
+      "created_at": "2026-12-31T06:39:46.623287",
+      "expires_at": null,
+      "source_frame_id": 1
+    }
+  ],
+  <mark>"contradiction": true</mark>
+}</code></pre>
+        <details>
+          <summary>Show the full response</summary>
+          <pre tabindex="0"><code>{
+  "entity": "checkout-api",
+  "total_cards": 3,
+  "expired_cards": 1,
+  "slots": [
+    {
+      "slot": "owner",
+      "values": [
+        {
+          "card_id": 3,
+          "value": "Priya",
+          "kind": "Fact",
+          "confidence": 1.0,
+          "created_at": "2026-12-31T06:39:46.630938",
+          "expires_at": null,
+          "source_frame_id": 5
+        }
+      ],
+      "contradiction": false
+    },
+    {
+      "slot": "region",
+      "values": [
+        {
+          "card_id": 2,
+          "value": "eu-frankfurt-1",
+          "kind": "Fact",
+          "confidence": 0.95,
+          "created_at": "2026-12-31T06:39:46.628110",
+          "expires_at": null,
+          "source_frame_id": 2
+        },
+        {
+          "card_id": 1,
+          "value": "us-ashburn-1",
+          "kind": "Fact",
+          "confidence": 0.7,
+          "created_at": "2026-12-31T06:39:46.623287",
+          "expires_at": null,
+          "source_frame_id": 1
+        }
+      ],
+      "contradiction": true
+    }
+  ],
+  "sources": [
+    {
+      "frame_id": 1,
+      "uri": "notes://runbook",
+      "title": "Runbook"
+    },
+    {
+      "frame_id": 2,
+      "uri": "notes://migration-log",
+      "title": "Migration log"
+    },
+    {
+      "frame_id": 5,
+      "uri": "notes://on-call",
+      "title": "On-call"
+    }
+  ]
+}</code></pre>
+        </details>
+        <p class="note">checkout-api is an example service. The output was recorded from oramemvid.</p>
+      </div>
+    </section>
+
+    <section class="search" id="search" aria-labelledby="search-title">
+      <h2 id="search-title">Word search misses the incident. Meaning finds it.</h2>
+      <p>We stored five short notes and searched for <strong>failed payment</strong>. The incident note never uses those words. Hybrid search, the default, ranks with both.</p>
+      <div class="table" tabindex="0" role="region" aria-labelledby="search-title">
+        <table>
+          <thead><tr><th scope="col">Note</th><th scope="col">Word</th><th scope="col">Meaning</th><th scope="col">Hybrid</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Retry policy <span>Retry a failed payment three times, then put the order on hold.</span></th><td>5.0</td><td>0.683</td><td>0.0328</td></tr>
+            <tr class="found"><th scope="row">Timeout incident <span>Customers could not pay for nine minutes because the card provider timed out.</span></th><td>Not found</td><td>0.361</td><td>0.0161</td></tr>
+            <tr><th scope="row">Migration log <span>We moved checkout-api to <span class="keep">eu-frankfurt-1</span> and shut down the old region.</span></th><td>Not found</td><td>0.213</td><td>0.0159</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Recorded scores for the top three results, rounded. Each mode has its own scale, so compare down a column, not across. Meaning search always returns the nearest notes, even weak ones such as the migration log.</p>
+    </section>
+
+    <section class="fit" id="fit" aria-labelledby="fit-title">
+      <h2 id="fit-title">Is it for you?</h2>
+      <div class="ways">
+        <div>
+          <h3>It fits if</h3>
+          <ul>
+            <li>You run Oracle Database, or can run the free container.</li>
+            <li>You want embeddings computed inside the database, not by an outside service.</li>
+            <li>Your agent speaks MCP, or you want plain HTTP or Python.</li>
+            <li>You need to know which source said what.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Look elsewhere if</h3>
+          <ul>
+            <li>You want a hosted service. You run this one yourself.</li>
+            <li>You want conflicts settled for you. It flags them, and you or your agent decide.</li>
+            <li>You need logins. The REST API has no authentication.</li>
+            <li>You want facts pulled out of text without running a model. That step needs a local Ollama server.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="run" id="run" aria-labelledby="run-title">
+      <div class="need">
+        <h2 id="run-title">Run it on your machine</h2>
+        <p><strong>You need</strong> Git, Docker with Compose, and <a href="https://docs.astral.sh/uv/">uv</a>. The first start downloads Oracle Database Free and an embedding model, so allow several minutes.</p>
+      </div>
+      <ol>
+        <li><h3>Get the code</h3><div class="cmd"><pre tabindex="0"><code>git clone <span class="keep">https://github.com/</span><wbr><span class="keep">jasperan/oramemvid</span>
+cd oramemvid</code></pre><button type="button" class="copy">Copy</button></div></li>
+        <li><h3>Start Oracle Database Free</h3><div class="cmd"><pre tabindex="0"><code>docker compose up <span class="keep">-d</span> <span class="keep">--wait</span></code></pre><button type="button" class="copy">Copy</button></div></li>
+        <li><h3>Install, and use the example settings</h3><div class="cmd"><pre tabindex="0"><code>uv sync <span class="keep">--extra mcp</span> <span class="keep">--extra oracle-onnx</span>
+cp .env.example .env</code></pre><button type="button" class="copy">Copy</button></div></li>
+        <li><h3>Create the tables and load the model</h3><div class="cmd"><pre tabindex="0"><code>uv run python <span class="keep">-m oramemvid.db</span></code></pre><button type="button" class="copy">Copy</button></div><p>It ends with <samp>Schema initialized successfully.</samp></p></li>
+        <li><h3>Connect your agent, or start the API</h3>
+          <div class="choice">
+            <div><h4>MCP client</h4><p>Add this to your client’s configuration, with your own path.</p><div class="cmd json"><pre tabindex="0"><code>{
+  "mcpServers": {
+    "oramemvid": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/path/to/oramemvid",
+        "run",
+        "oramemvid-mcp"
+      ]
+    }
+  }
+}</code></pre><button type="button" class="copy">Copy</button></div></div>
+            <div><h4>REST API</h4><p>Then open <code>localhost:8000/docs</code> to try every endpoint.</p><div class="cmd"><pre tabindex="0"><code>uv run uvicorn oramemvid.api:app <span class="keep">--port 8000</span></code></pre><button type="button" class="copy">Copy</button></div></div>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section class="inside" aria-labelledby="inside-title">
+      <div>
+        <h2 id="inside-title">What your agent can call</h2>
+        <dl>
+          <div><dt>remember</dt><dd>Store one fact, with a confidence, source and end date.</dd></div>
+          <div><dt>recall_entity</dt><dd>Get everything known about an entity, conflicts flagged.</dd></div>
+          <div><dt>ingest_text</dt><dd>Store text as searchable chunks.</dd></div>
+          <div><dt>search</dt><dd>Search by word, by meaning or both.</dd></div>
+          <div><dt>delete_expired_cards</dt><dd>Remove facts past their end date.</dd></div>
+        </dl>
+        <p>Five more tools list and fetch single items and check health. The REST API also takes PDF, DOCX, XLSX, PPTX and TXT files.</p>
+      </div>
+      <div>
+        <h2>What Oracle does</h2>
+        <dl>
+          <div><dt>Embeddings</dt><dd>An ONNX model runs in the database through <code>VECTOR_EMBEDDING()</code>.</dd></div>
+          <div><dt>Meaning search</dt><dd><code>VECTOR_DISTANCE</code> with an HNSW index.</dd></div>
+          <div><dt>Word search</dt><dd>Oracle Text <code>CONTAINS</code>.</dd></div>
+          <div><dt>Duplicates</dt><dd>A unique SHA-256 hash stores the same text once.</dd></div>
+        </dl>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p><b>oramemvid</b> is open source under the <a href="https://github.com/jasperan/oramemvid/blob/master/LICENSE">MIT License</a>. Inspired by <a href="https://github.com/memvid/memvid">memvid</a>.</p>
+    <nav aria-label="More">
+      <a href="https://github.com/jasperan/oramemvid#readme">Read the README</a>
+      <a href="https://github.com/jasperan/oramemvid/blob/master/docs/oramemvid-launch.mp4">Watch the 60-second film</a>
+      <a href="https://github.com/jasperan/oramemvid/issues">Report a problem</a>
+    </nav>
+  </footer>
+  <p class="status" id="status" role="status"></p>
+  <script src="main.js" defer></script>
+</body>
+</html>
