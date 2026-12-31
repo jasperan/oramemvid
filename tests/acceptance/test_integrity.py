@@ -19,6 +19,7 @@ from .support import (
 pytestmark = pytest.mark.oracle
 
 _NOT_HISTORY = {"SCHEMA_VERSION", "DOCUMENTS"}
+_DERIVED = ("EMBEDDING", "EMBEDDING_PARTS")
 
 
 def _tables(conn) -> list[str]:
@@ -161,11 +162,11 @@ def test_the_database_refuses_direct_changes(history):
 
 
 def test_verify_notices_every_changed_value(unguarded):
-    """The embedding is left out: the contract hashes the text only."""
+    """Verify covers what was remembered: content, metadata and order. Derived data has its own test."""
     missed = []
     for table in _history_tables(unguarded):
         for column, data_type in _columns(unguarded, table):
-            if data_type == "VECTOR":
+            if column in _DERIVED:
                 continue
             for end in ("MIN", "MAX"):
                 for forged in _forgeries(column, data_type, table):
@@ -182,6 +183,26 @@ def test_verify_notices_every_changed_value(unguarded):
                         break
     assert not missed
     assert verify(unguarded)["ok"]
+
+
+def test_changing_derived_data_changes_nothing_that_was_remembered(unguarded):
+    """Embeddings can be computed again from the content, so they are outside what verify covers."""
+    def remembered():
+        ids = [f["frame_id"] for c in commits(unguarded) for f in c["frames"]]
+        return commits(unguarded), [get_frame(unguarded, frame_id) for frame_id in ids], verify(unguarded)
+
+    before = remembered()
+    assert before[-1]["ok"]
+    for change in (
+        "embedding = (SELECT o.embedding FROM payloads o ORDER BY o.payload_id DESC FETCH FIRST 1 ROW ONLY)",
+        "embedding_parts = embedding_parts + 1",
+    ):
+        assert _accepted(
+            unguarded,
+            f"UPDATE payloads SET {change} WHERE payload_id = (SELECT MIN(payload_id) FROM payloads)",
+        ), change
+        assert remembered() == before, change
+        unguarded.rollback()
 
 
 def test_verify_notices_removed_rows(unguarded):
