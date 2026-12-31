@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     embedding_provider: Literal["oracle_onnx", "ollama", "sentence_transformers"] = "oracle_onnx"
     onnx_model_name: str = "all_minilm_l6_v2"
     onnx_directory_name: str = "onnx_model_dir"
-    ollama_embed_model: str = "nomic-embed-text"
+    ollama_embed_model: str = "all-minilm"
     chunk_size: int = 512
     chunk_overlap: int = 50
     max_upload_bytes: int = 50 * 1024 * 1024
