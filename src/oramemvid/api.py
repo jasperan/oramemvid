@@ -410,7 +410,7 @@ PointInTime = "A `commit_seq`, or an ISO date or datetime."
     summary="Store text",
     responses=api_docs.responses(
         api_docs.INGEST_TEXT,
-        api_docs.LENGTH_REQUIRED | api_docs.TEXT_TOO_LARGE | api_docs.TEXT_TOO_LONG,
+        api_docs.LENGTH_REQUIRED | api_docs.TEXT_TOO_LARGE,
     ),
 )
 def route_ingest_text(req: IngestTextRequest):
@@ -441,8 +441,7 @@ def route_ingest_text(req: IngestTextRequest):
     summary="Upload a file",
     responses=api_docs.responses(
         api_docs.INGEST_FILE,
-        api_docs.LENGTH_REQUIRED | api_docs.FILE_TOO_LARGE | api_docs.UNSUPPORTED_FILE
-        | api_docs.TEXT_TOO_LONG,
+        api_docs.LENGTH_REQUIRED | api_docs.FILE_TOO_LARGE | api_docs.UNSUPPORTED_FILE,
     ),
 )
 def route_ingest_file(
