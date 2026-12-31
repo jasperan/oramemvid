@@ -4,6 +4,10 @@ Agent memory you can rewind, inside Oracle Database.
 
 oramemvid keeps what an AI agent learns as an append-only sequence of **Smart Frames**. When a fact changes, a new frame supersedes the old one and both stay, so you can read memory as it was at any commit.
 
+[![A timeline of six commits with the playhead on commit 3. A search with as_of=3 answers: checkout-api runs in us-ashburn-1. Commit 4, which moves it to eu-frankfurt-1, is faded.](docs/oramemvid-launch.jpg)](docs/oramemvid-launch.mp4)
+
+[Watch the 52-second film](docs/oramemvid-launch.mp4) (MP4, 6 MB, music but no voice). Its output comes from the example below.
+
 [Play with the timeline](https://jasperan.github.io/oramemvid/) on the website, or run it: an agent learns where a service runs, the service moves, and you rewind to see both.
 
 ```bash
@@ -225,9 +229,6 @@ all structured cards about an entity:
 
 A card linked to a frame leaves current memory when that frame's text is no longer current.
 `DELETE /memory/expired` takes out cards whose `expires_at` has passed. Earlier views keep both.
-
-[Watch the 60-second film](docs/oramemvid-launch.mp4) (MP4, 6 MB) about cards, contradictions and
-search. It was made before the timeline.
 
 ## Architecture
 
