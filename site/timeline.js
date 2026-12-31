@@ -3,9 +3,9 @@ const RECORDING = {
   "steps": [
     {
       "commit_seq": 1,
-      "committed_at": "2026-12-31T08:49:53.330748",
+      "committed_at": "2026-12-31T10:41:44.916563",
       "kind": "ingest",
-      "checksum": "9293119897ecdd8958bd9c251db4e89f669718c5418af46d4e0f74e4c730855f",
+      "checksum": "0c9ce6648aab1baf80c6056f92200805d3ad37cdb4007bedd334beb9a6676872",
       "frames": [
         {
           "frame_id": 1,
@@ -30,9 +30,9 @@ const RECORDING = {
     },
     {
       "commit_seq": 2,
-      "committed_at": "2026-12-31T08:49:53.756817",
+      "committed_at": "2026-12-31T10:41:45.105434",
       "kind": "ingest",
-      "checksum": "532a5d12fc19ec00ce57d5ac19afd8dd4f4e4c046c105dbdbb03fa82b0c2a346",
+      "checksum": "794f4409d30d8cda7275358b2cea3d7856bae7dec390a58a34c9488d5b4ab1f4",
       "frames": [
         {
           "frame_id": 2,
@@ -64,9 +64,9 @@ const RECORDING = {
     },
     {
       "commit_seq": 3,
-      "committed_at": "2026-12-31T08:49:53.856888",
+      "committed_at": "2026-12-31T10:41:45.171986",
       "kind": "ingest",
-      "checksum": "acddc66c05a53650e0d49413e4c98286ce1fa67d09ad4bc8d5a7f500e3c15843",
+      "checksum": "6d6503c2fbbd911e370811c719acf9f4eb61486067ff78a7cd36fcaa382c63f4",
       "frames": [
         {
           "frame_id": 3,
@@ -105,9 +105,9 @@ const RECORDING = {
     },
     {
       "commit_seq": 4,
-      "committed_at": "2026-12-31T08:49:53.913789",
+      "committed_at": "2026-12-31T10:41:45.227677",
       "kind": "supersede",
-      "checksum": "5cdd8d4ac1134ee002c798c4eac1feb70fff70262d5cdd6696507b46b7a659ff",
+      "checksum": "319483a12c4a797918547e69ad1d475d736b9c73efbb88af234aa6c40894cffe",
       "frames": [
         {
           "frame_id": 4,
@@ -146,9 +146,9 @@ const RECORDING = {
     },
     {
       "commit_seq": 5,
-      "committed_at": "2026-12-31T08:49:53.967367",
+      "committed_at": "2026-12-31T10:41:45.278376",
       "kind": "ingest",
-      "checksum": "d9ac162e2546a422cd4d95848a692832b3fe6c41b76f34f61ee209d6b87a44d4",
+      "checksum": "2d12075949e16487ad6853f93f991c5f3ae7fccab70b90a4979ed7b2f00774d6",
       "frames": [
         {
           "frame_id": 5,
@@ -194,9 +194,9 @@ const RECORDING = {
     },
     {
       "commit_seq": 6,
-      "committed_at": "2026-12-31T08:49:53.970495",
+      "committed_at": "2026-12-31T10:41:45.281083",
       "kind": "delete",
-      "checksum": "6b393a5bb33c124aca5e46668494f26198be97e9f9a9c435561301271f59ca3f",
+      "checksum": "bbd9c68a2060abf131f5ac3dcabfc0c80d1d09db50a6256ca53daa82f5b8e234",
       "frames": [
         {
           "frame_id": 6,
@@ -233,35 +233,5 @@ const RECORDING = {
       ],
       "answer": 4
     }
-  ],
-  "first_frame": {
-    "frame_id": 1,
-    "uri": "demo://checkout-api/runbook",
-    "title": "Runbook",
-    "content_hash": "1b549998bf2043950bb8b7af6279fd9100bb60bc6258e332a68b067b0d932a91",
-    "encoding": "raw",
-    "doc_id": null,
-    "created_at": "2026-12-31T08:49:53.330748",
-    "commit_seq": 1,
-    "op": "put",
-    "supersedes": null,
-    "superseded_by": 4,
-    "checksum": "44be07cbd4b4b17321db085aa8f77f5d8c2d7f23be4d17c86de0a44eefaa132f",
-    "status": "superseded",
-    "content": "checkout-api runs in us-ashburn-1.",
-    "tags": null
-  },
-  "verify": {
-    "ok": true,
-    "commits_checked": 6,
-    "frames_checked": 6,
-    "cards_checked": 0,
-    "payloads_checked": 4,
-    "purged": 0,
-    "first_error": null,
-    "head": {
-      "commit_seq": 6,
-      "checksum": "6b393a5bb33c124aca5e46668494f26198be97e9f9a9c435561301271f59ca3f"
-    }
-  }
+  ]
 };
