@@ -14,7 +14,7 @@ See what it does and whether it suits you at [jasperan.github.io/oramemvid](http
 
 - **Frame storage**: Append-only content chunks with SHA-256 deduplication
 - **Memory cards**: Structured entity/slot/value knowledge extracted by LLM
-- **Hybrid search**: Oracle Text (BM25) + Vector similarity (HNSW), fused with reciprocal rank fusion
+- **Hybrid search**: Oracle Text + Vector similarity (HNSW), fused with reciprocal rank fusion
 - **In-database embeddings**: ONNX model runs inside Oracle via `VECTOR_EMBEDDING()`
 - **Document ingestion**: PDF, DOCX, XLSX, PPTX, TXT
 - **REST API**: FastAPI endpoints to ingest, search, read and delete, with interactive docs at `/docs`
@@ -135,7 +135,7 @@ all structured cards about an entity:
 | Component | Oracle Feature |
 |-----------|---------------|
 | Frame storage | `CLOB` + `VECTOR(384)` columns |
-| Text search | Oracle Text `CONTAINS` with BM25 |
+| Text search | Oracle Text `CONTAINS`, ranked by `SCORE` |
 | Vector search | `VECTOR_DISTANCE` with HNSW index |
 | Embeddings | In-database `VECTOR_EMBEDDING()` via ONNX |
 | Deduplication | SHA-256 content hashing with unique constraints |
@@ -154,7 +154,7 @@ All settings via environment variables with `ORAMEMVID_` prefix:
 | `ORAMEMVID_ONNX_MODEL_NAME` | `all_minilm_l6_v2` | Oracle mining model name |
 | `ORAMEMVID_OLLAMA_URL` | `http://localhost:11434` | Ollama API endpoint |
 | `ORAMEMVID_OLLAMA_MODEL` | `qwen3.5:9b` | LLM for memory extraction |
-| `ORAMEMVID_OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Embedding model when the provider is `ollama`; must output 384 dimensions (see [Bootstrap Notes](#bootstrap-notes)) |
+| `ORAMEMVID_OLLAMA_EMBED_MODEL` | `all-minilm` | Embedding model when the provider is `ollama`; must output 384 dimensions (see [Bootstrap Notes](#bootstrap-notes)) |
 | `ORAMEMVID_CHUNK_SIZE` | `512` | Words per frame chunk |
 | `ORAMEMVID_CHUNK_OVERLAP` | `50` | Overlap words; must be smaller than chunk size |
 | `ORAMEMVID_MAX_UPLOAD_BYTES` | `52428800` | Maximum `/ingest/file` upload size |
@@ -180,12 +180,11 @@ Oracle-compatible tokenizer-plus-transformer ONNX pipeline, then loads it with
 `DBMS_VECTOR.LOAD_ONNX_MODEL`. Startup fails explicitly if the model cannot be
 built or loaded instead of silently pretending to fall back to another provider.
 
-To avoid ONNX setup entirely during local development, use Ollama with a
-384-dimension model. The schema stores `VECTOR(384)`, so the default
-`nomic-embed-text` (768 dimensions) does not fit:
+To avoid ONNX setup entirely during local development, use Ollama. The schema
+stores `VECTOR(384)`, so the model must output 384 dimensions, as the default
+`all-minilm` does:
 
 ```bash
 ollama pull all-minilm
 export ORAMEMVID_EMBEDDING_PROVIDER=ollama
-export ORAMEMVID_OLLAMA_EMBED_MODEL=all-minilm
 ```
