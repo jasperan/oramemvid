@@ -18,9 +18,71 @@ async def test_server_registers_expected_tools(server):
         "ingest_text", "search", "remember", "recall_entity",
         "list_memory_cards", "get_memory_card", "list_frames",
         "get_frame", "delete_expired_cards", "health",
+        "timeline", "frame_history", "memory_diff", "verify_timeline",
     ):
         assert expected in tools, f"missing tool {expected}"
     assert "what does the system know about X" in tools["recall_entity"]
+
+
+@pytest.mark.asyncio
+async def test_agents_can_rewind_but_never_purge(server):
+    tools = {t.name: t for t in await server.list_tools()}
+    assert not [name for name in tools if "purge" in name]
+    for name in ("search", "recall_entity", "list_frames", "list_memory_cards"):
+        assert "as_of" in tools[name].input_schema["properties"], name
+        assert "as_of" in tools[name].description, name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "arguments", "function"),
+    [
+        ("search", {"query": "x"}, "search_hybrid"),
+        ("search", {"query": "x", "mode": "text"}, "search_text"),
+        ("search", {"query": "x", "mode": "vector"}, "search_vector"),
+        ("recall_entity", {"entity": "x"}, "get_entity_profile"),
+        ("list_frames", {}, "list_frames"),
+        ("list_memory_cards", {}, "list_memory_cards"),
+    ],
+)
+async def test_as_of_reaches_the_core(monkeypatch, server, tool, arguments, function):
+    import oramemvid.mcp_server as mcp_module
+
+    seen = []
+
+    def fake(*_args, **kwargs):
+        seen.append(kwargs["as_of"])
+        return {} if tool == "recall_entity" else []
+
+    monkeypatch.setattr(mcp_module, "_run", lambda callback: callback(None))
+    monkeypatch.setattr(mcp_module, "_provider", object())
+    monkeypatch.setattr(mcp_module, function, fake)
+    for as_of in (7, "2026-05-03", None):
+        await server.call_tool(tool, {**arguments, "as_of": as_of})
+    assert seen == [7, "2026-05-03", None]
+
+
+@pytest.mark.asyncio
+async def test_tool_errors_name_the_problem(monkeypatch, server):
+    import oracledb
+    from mcp.server.mcpserver.exceptions import ToolError
+    from oracledb.errors import _Error
+
+    import oramemvid.mcp_server as mcp_module
+
+    class DownPool:
+        def acquire(self):
+            raise oracledb.OperationalError(
+                _Error("DPY-6005: cannot connect to database."))
+
+    monkeypatch.setattr(mcp_module, "get_pool", lambda _settings: DownPool())
+    with pytest.raises(ToolError, match="Oracle Database is unavailable: DPY-6005"):
+        await server.call_tool("timeline", {})
+
+    monkeypatch.setattr(mcp_module, "_run", lambda callback: callback(None))
+    monkeypatch.setattr(mcp_module, "get_history", lambda _conn, _uri: [])
+    with pytest.raises(ToolError, match="Nothing was ever stored at uri 'notes://nope'"):
+        await server.call_tool("frame_history", {"uri": "notes://nope"})
 
 
 @pytest.mark.asyncio

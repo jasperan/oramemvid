@@ -1,11 +1,12 @@
 """Text and example payloads shown on the REST API's /docs and /redoc pages."""
 
 DESCRIPTION = """\
-Three things are stored:
+Memory is an append-only timeline. Four things are stored:
 
-- **Document**: one uploaded file.
-- **Frame**: one chunk of text from a document or a text snippet, with its embedding.
+- **Commit**: one ingest, replacement or delete, numbered in order by `commit_seq`.
+- **Frame**: one chunk of text from a document or a text snippet, with its embedding. It never changes; a newer frame can supersede it.
 - **Memory card**: one entity/slot/value fact with a confidence score, usually extracted from a frame by an LLM.
+- **Document**: one uploaded file.
 
 Start here:
 
@@ -13,15 +14,19 @@ Start here:
 2. Find it with `GET /search`.
 3. To get memory cards, ingest with `extract_memories` set to true. This needs a running Ollama server.
 4. Read what was learned about an entity with `GET /memory/profile`.
+5. See what changed with `GET /timeline`, then pass a `commit_seq` or a date as `as_of` to read memory as it was then.
 
-The API has no authentication, and deletes cannot be undone. Keep it on a trusted network.
+A delete hides a frame from current memory and keeps it in history. Only `POST /frames/{frame_id}/purge` erases text, and it cannot be undone.
+
+The API has no authentication. Keep it on a trusted network. When the database cannot be reached, every route except `/health` answers 503.
 """
 
 TAGS = [
-    {"name": "Ingest", "description": "Add text and files. Exact duplicates are stored once."},
+    {"name": "Ingest", "description": "Add text and files. New text at a known URI replaces the old version."},
     {"name": "Search", "description": "Find frames by keyword, by meaning, or both."},
+    {"name": "Timeline", "description": "See what changed and when, and check that history is intact."},
     {"name": "Memory cards", "description": "Read, extract and delete stored facts."},
-    {"name": "Frames", "description": "Read and delete stored text chunks."},
+    {"name": "Frames", "description": "Read, delete and purge stored text chunks."},
     {"name": "Documents", "description": "List uploaded files."},
     {"name": "Status", "description": "Row counts and database health."},
 ]
@@ -29,8 +34,15 @@ TAGS = [
 _TEXT = "Oracle supports vector embeddings natively."
 _HASH = "4d3b0d58efb1e70c4f7ec2c8c5102c5429b69bce726beb2e14481136ca9a7952"
 _CREATED = "2026-05-03T12:30:00.123456"
+_CHECKSUM = "b1f0c7a35d0e4c6f8a92e7d41c3b5a6f9e8d7c6b5a4938271605f4e3d2c1b0a9"
 
-INGEST_TEXT = {"uri": "test://example", "total_frames": 1, "frame_ids": [1]}
+INGEST_TEXT = {
+    "uri": "test://example",
+    "total_frames": 1,
+    "frame_ids": [1],
+    "commit_seq": 1,
+    "superseded": 0,
+}
 
 INGEST_FILE = {
     "doc_id": 1,
@@ -38,6 +50,17 @@ INGEST_FILE = {
     "total_frames": 2,
     "frame_ids": [2, 3],
     "skipped": False,
+    "commit_seq": 2,
+    "superseded": 0,
+}
+
+_TIMELINE_FIELDS = {
+    "commit_seq": 1,
+    "op": "put",
+    "supersedes": None,
+    "superseded_by": None,
+    "checksum": _CHECKSUM,
+    "status": "current",
 }
 
 FRAME_LIST = [
@@ -49,6 +72,7 @@ FRAME_LIST = [
         "encoding": "raw",
         "doc_id": None,
         "created_at": _CREATED,
+        **_TIMELINE_FIELDS,
     }
 ]
 
@@ -62,6 +86,60 @@ FRAME = {
     "doc_id": None,
     "tags": None,
     "created_at": _CREATED,
+    **_TIMELINE_FIELDS,
+}
+
+TIMELINE = [
+    {
+        "commit_seq": 3,
+        "committed_at": _CREATED,
+        "kind": "supersede",
+        "checksum": _CHECKSUM,
+        "frames": [
+            {
+                "frame_id": 5,
+                "uri": "notes://runbook",
+                "title": "Runbook",
+                "op": "put",
+                "supersedes": 4,
+                "preview": "Deploy checkout-api to eu-frankfurt-1.",
+            }
+        ],
+    }
+]
+
+HISTORY = [
+    {
+        "commit_seq": 2,
+        "committed_at": "2026-05-01T09:00:00.000000",
+        "op": "put",
+        "frame_ids": [4],
+        "content": "Deploy checkout-api to us-ashburn-1.",
+    },
+    {
+        "commit_seq": 3,
+        "committed_at": _CREATED,
+        "op": "put",
+        "frame_ids": [5],
+        "content": "Deploy checkout-api to eu-frankfurt-1.",
+    },
+]
+
+DIFF = {
+    "from": 2,
+    "to": 3,
+    "added": [],
+    "superseded": [{"uri": "notes://runbook", "old_frame_ids": [4], "new_frame_ids": [5]}],
+    "removed": [],
+}
+
+VERIFY = {
+    "ok": True,
+    "commits_checked": 3,
+    "frames_checked": 5,
+    "payloads_checked": 5,
+    "purged": 0,
+    "first_error": None,
 }
 
 
@@ -168,9 +246,18 @@ def responses(example, errors: dict[int, tuple[str, str]] | None = None) -> dict
 
 
 FRAME_NOT_FOUND = {404: ("No frame has this id", "Frame not found")}
+FRAME_PURGED = {
+    410: ("The frame was purged", "Frame 5 was purged: its text and embedding are gone"),
+}
+URI_NOT_FOUND = {
+    404: ("Nothing was ever stored at this URI", "Nothing was ever stored at URI 'notes://runbok'"),
+}
+BAD_AS_OF = {
+    400: ("The point in time is not valid, or no such commit exists", "Commit 99 does not exist"),
+}
 CARD_NOT_FOUND = {404: ("No memory card has this id", "Memory card not found")}
 BAD_FILTER = {
-    400: ("A time, tag or kind filter is invalid", "Tag filters must use key=value syntax"),
+    400: ("A time, tag or kind filter or `as_of` is invalid", "Tag filters must use key=value syntax"),
 }
 LENGTH_REQUIRED = {
     411: ("The request has no Content-Length header", "Content-Length header is required"),

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
+import oracledb
 from fastapi import FastAPI, File, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -17,6 +18,7 @@ from oramemvid.config import get_settings
 from oramemvid.db import close_pool, get_capabilities, get_pool, init_schema
 from oramemvid.embeddings import get_embedding_provider
 from oramemvid.entity_profile import get_entity_profile
+from oramemvid.errors import database_unavailable
 from oramemvid.frames import delete_frame, get_frame, list_frames
 from oramemvid.ingest import ingest_file, ingest_text
 from oramemvid.llm import get_llm_provider
@@ -35,6 +37,7 @@ from oramemvid.search import (
     search_text,
     search_vector,
 )
+from oramemvid.timeline import diff, get_history, get_timeline, purge_frame, verify
 
 settings = get_settings()
 embedding_provider = get_embedding_provider(settings)
@@ -61,6 +64,16 @@ def _db_conn():
         yield conn
     finally:
         _release_conn(conn)
+
+
+@contextmanager
+def _read_conn():
+    """A connection for reads that take `as_of` or a range: a value the core rejects is a 400."""
+    with _db_conn() as conn:
+        try:
+            yield conn
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _validate_upload_suffix(filename: str | None) -> str:
@@ -243,10 +256,11 @@ def _run_filtered_search(
     tags: list[str] | None,
     entity: str | None,
     kind: str | None,
+    as_of: str | None,
     *extra_args,
 ):
     filter_args = _search_filter_args(tags, entity, kind)
-    with _db_conn() as conn:
+    with _read_conn() as conn:
         try:
             return search_func(
                 conn,
@@ -255,10 +269,9 @@ def _run_filtered_search(
                 top_k=top_k,
                 time_from=time_from,
                 time_to=time_to,
+                as_of=as_of,
                 **filter_args,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except SearchCapabilityError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -281,6 +294,14 @@ app = FastAPI(
     swagger_ui_parameters={"defaultModelsExpandDepth": 0},
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(oracledb.Error)
+async def database_error(_request: Request, exc: oracledb.Error):
+    detail = database_unavailable(exc)
+    if detail is None:
+        raise exc
+    return JSONResponse({"detail": detail}, status_code=503)
 
 
 @app.middleware("http")
@@ -364,6 +385,16 @@ SourceKind = Annotated[
         json_schema_extra={"enum": sorted(VALID_KINDS)},
     ),
 ]
+AsOf = Annotated[
+    str | SkipJsonSchema[None],
+    Query(
+        description=(
+            "Answer from memory as it was then: a `commit_seq` from `GET /timeline`, or an ISO date "
+            "or datetime. Write the `+` of a UTC offset as `%2B`. Leave it out for current memory."
+        ),
+    ),
+]
+PointInTime = "A `commit_seq`, or an ISO date or datetime."
 
 
 # --- Ingest routes ---
@@ -380,7 +411,9 @@ SourceKind = Annotated[
 def route_ingest_text(req: IngestTextRequest):
     """Split the text into frames, embed them and store them.
 
-    A chunk that is already stored is not stored again: its existing frame id is returned.
+    Everything goes in as one commit. New text at a `uri` that already has some replaces it as a
+    whole, and `superseded` counts the frames replaced; they stay readable with `as_of`. The same
+    text at the same `uri` changes nothing.
     """
     with _db_conn() as conn:
         llm = llm_provider if req.extract_memories else None
@@ -423,8 +456,8 @@ def route_ingest_file(
 ):
     """Extract the file's text, split it into frames, embed them and store them.
 
-    A file that is already stored is not read again: the response has `skipped: true`
-    and no `frame_ids`.
+    A changed file with a known filename replaces the earlier version as a whole. A file that is
+    already stored is not read again: the response has `skipped: true` and no `frame_ids`.
     """
     suffix = _validate_upload_suffix(file.filename)
     tmp_path = _write_upload_to_temp(file, suffix, settings.max_upload_bytes)
@@ -450,11 +483,22 @@ def route_ingest_file(
 # --- Frame routes ---
 
 
+def _require_frame(conn, frame_id: int, *, payload: bool = False) -> dict:
+    frame = get_frame(conn, frame_id)
+    if frame is None:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    if payload and frame["status"] == "purged":
+        raise HTTPException(
+            status_code=410, detail=f"Frame {frame_id} was purged: its text and embedding are gone",
+        )
+    return frame
+
+
 @app.get(
     "/frames",
     tags=["Frames"],
     summary="List frames",
-    responses=api_docs.responses(api_docs.FRAME_LIST),
+    responses=api_docs.responses(api_docs.FRAME_LIST, api_docs.BAD_AS_OF),
 )
 def route_list_frames(
     limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of frames to return.")] = 20,
@@ -462,10 +506,15 @@ def route_list_frames(
     doc_id: Annotated[
         int | None, Query(description="Only frames from this document."),
     ] = None,
+    as_of: AsOf = None,
 ):
-    """List frames, oldest id first, without their text. Fetch one frame to read its content."""
-    with _db_conn() as conn:
-        return list_frames(conn, limit=limit, offset=offset, doc_id=doc_id)
+    """List current frames, oldest id first, without their text. Fetch one frame to read its content.
+
+    Superseded and deleted frames are left out. Use `as_of` to list what was current earlier, or
+    `GET /timeline` to see every frame.
+    """
+    with _read_conn() as conn:
+        return list_frames(conn, limit=limit, offset=offset, doc_id=doc_id, as_of=as_of)
 
 
 @app.get(
@@ -475,12 +524,13 @@ def route_list_frames(
     responses=api_docs.responses(api_docs.FRAME, api_docs.FRAME_NOT_FOUND),
 )
 def route_get_frame(frame_id: FrameId):
-    """Return one frame with its full text."""
+    """Return one frame with its full text, whatever its `status`.
+
+    `status` is `current`, `superseded` (`superseded_by` names the newer frame), `tombstoned`
+    or `purged`. A purged frame keeps its header, and its `content` is null.
+    """
     with _db_conn() as conn:
-        frame = get_frame(conn, frame_id)
-        if frame is None:
-            raise HTTPException(status_code=404, detail="Frame not found")
-        return frame
+        return _require_frame(conn, frame_id)
 
 
 @app.delete(
@@ -490,12 +540,128 @@ def route_get_frame(frame_id: FrameId):
     responses=api_docs.responses({"deleted": True}, api_docs.FRAME_NOT_FOUND),
 )
 def route_delete_frame(frame_id: FrameId):
-    """Permanently delete the frame and every memory card extracted from it."""
+    """Remove the frame and the memory cards extracted from it from current memory.
+
+    The delete is a new commit that adds a tombstone. Nothing is erased: reads with an earlier
+    `as_of` still return the frame. To erase its text, use `POST /frames/{frame_id}/purge`.
+    """
     with _db_conn() as conn:
         deleted = delete_frame(conn, frame_id)
         if not deleted:
-            raise HTTPException(status_code=404, detail="Frame not found")
+            frame = _require_frame(conn, frame_id)
+            raise HTTPException(
+                status_code=404, detail=f"Frame {frame_id} is already {frame['status']}",
+            )
         return {"deleted": True}
+
+
+@app.post(
+    "/frames/{frame_id}/purge",
+    tags=["Frames"],
+    summary="Erase a frame's text for good",
+    responses=api_docs.responses(
+        {"purged": True}, api_docs.FRAME_NOT_FOUND | api_docs.FRAME_PURGED,
+    ),
+)
+def route_purge_frame(frame_id: FrameId):
+    """Permanently erase the frame's text and embedding, at every point in time.
+
+    Cannot be undone. Identical text is stored once, so every frame with the same
+    `content_hash` loses it too. The frame's header and checksum stay, so the timeline still
+    verifies.
+    """
+    with _db_conn() as conn:
+        if not purge_frame(conn, frame_id):
+            _require_frame(conn, frame_id, payload=True)
+            raise HTTPException(status_code=409, detail=f"Frame {frame_id} could not be purged")
+        return {"purged": True}
+
+
+# --- Timeline routes ---
+
+
+@app.get(
+    "/timeline",
+    tags=["Timeline"],
+    summary="List commits in order",
+    responses=api_docs.responses(api_docs.TIMELINE, api_docs.BAD_AS_OF),
+)
+def route_timeline(
+    since: Annotated[
+        str | SkipJsonSchema[None], Query(description=f"First commit to return. {PointInTime}"),
+    ] = None,
+    until: Annotated[
+        str | SkipJsonSchema[None], Query(description=f"Last commit to return. {PointInTime}"),
+    ] = None,
+    uri: Annotated[
+        str | SkipJsonSchema[None], Query(description="Only commits that touched this URI."),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of commits to return.")] = 50,
+    reverse: Annotated[bool, Query(description="Newest commit first.")] = False,
+):
+    """List commits, oldest first, each with the frames it added.
+
+    Every ingest, replacement and delete is one commit. A frame with `op: tombstone` marks a
+    delete, and `supersedes` names the frame it replaces.
+    """
+    with _read_conn() as conn:
+        return get_timeline(
+            conn, since=since, until=until, uri=uri, limit=limit, reverse=reverse,
+        )
+
+
+@app.get(
+    "/timeline/history",
+    tags=["Timeline"],
+    summary="List every version of one URI",
+    responses=api_docs.responses(api_docs.HISTORY, api_docs.URI_NOT_FOUND),
+)
+def route_timeline_history(
+    uri: Annotated[
+        str,
+        Query(
+            description="The URI given at ingest (exact match).",
+            openapi_examples={"runbook": {"value": "notes://runbook"}},
+        ),
+    ],
+):
+    """Return what was stored at the URI over time, oldest version first, deletes included."""
+    with _db_conn() as conn:
+        versions = get_history(conn, uri)
+        if not versions:
+            raise HTTPException(status_code=404, detail=f"Nothing was ever stored at URI {uri!r}")
+        return versions
+
+
+@app.get(
+    "/timeline/diff",
+    tags=["Timeline"],
+    summary="Compare memory at two points",
+    responses=api_docs.responses(api_docs.DIFF, api_docs.BAD_AS_OF),
+)
+def route_timeline_diff(
+    from_seq: Annotated[str, Query(alias="from", description=f"Earlier point. {PointInTime}")],
+    to_seq: Annotated[str, Query(alias="to", description=f"Later point. {PointInTime}")],
+):
+    """Return what was added, superseded and removed after `from`, up to and including `to`."""
+    with _read_conn() as conn:
+        return diff(conn, from_seq, to_seq)
+
+
+@app.get(
+    "/timeline/verify",
+    tags=["Timeline"],
+    summary="Check that history is intact",
+    responses=api_docs.responses(api_docs.VERIFY),
+)
+def route_timeline_verify():
+    """Recompute every payload hash, frame checksum and commit checksum.
+
+    Reads the whole store, so it takes longer as memory grows. Returns 200 either way: read
+    `ok`, and `first_error` for the first broken link. Purged payloads are counted, not errors.
+    """
+    with _db_conn() as conn:
+        return verify(conn)
 
 
 # --- Search routes ---
@@ -519,6 +685,7 @@ def route_search(
     tags: TagFilters = None,
     entity: SourceEntity = None,
     kind: SourceKind = None,
+    as_of: AsOf = None,
 ):
     """Return the best-matching frames, highest `score` first.
 
@@ -527,15 +694,15 @@ def route_search(
     """
     if mode == "text":
         return _run_filtered_search(
-            search_text, query, top_k, time_from, time_to, tags, entity, kind,
+            search_text, query, top_k, time_from, time_to, tags, entity, kind, as_of,
         )
     if mode == "vector":
         return _run_filtered_search(
-            search_vector, query, top_k, time_from, time_to, tags, entity, kind,
+            search_vector, query, top_k, time_from, time_to, tags, entity, kind, as_of,
             embedding_provider,
         )
     return _run_filtered_search(
-        search_hybrid, query, top_k, time_from, time_to, tags, entity, kind,
+        search_hybrid, query, top_k, time_from, time_to, tags, entity, kind, as_of,
         embedding_provider,
     )
 
@@ -554,6 +721,7 @@ def route_search_text(
     tags: TagFilters = None,
     entity: SourceEntity = None,
     kind: SourceKind = None,
+    as_of: AsOf = None,
 ):
     """Same as `GET /search?mode=text`. A frame must contain every word in the query.
 
@@ -561,7 +729,7 @@ def route_search_text(
     and every score is 1.
     """
     return _run_filtered_search(
-        search_text, query, top_k, time_from, time_to, tags, entity, kind,
+        search_text, query, top_k, time_from, time_to, tags, entity, kind, as_of,
     )
 
 
@@ -579,10 +747,11 @@ def route_search_vector(
     tags: TagFilters = None,
     entity: SourceEntity = None,
     kind: SourceKind = None,
+    as_of: AsOf = None,
 ):
     """Same as `GET /search?mode=vector`. The score is cosine similarity: higher is closer."""
     return _run_filtered_search(
-        search_vector, query, top_k, time_from, time_to, tags, entity, kind,
+        search_vector, query, top_k, time_from, time_to, tags, entity, kind, as_of,
         embedding_provider,
     )
 
@@ -594,7 +763,7 @@ def route_search_vector(
     "/memory",
     tags=["Memory cards"],
     summary="List memory cards",
-    responses=api_docs.responses([api_docs.CARD]),
+    responses=api_docs.responses([api_docs.CARD], api_docs.BAD_AS_OF),
 )
 def route_list_memory_cards(
     entity: Annotated[
@@ -609,12 +778,13 @@ def route_list_memory_cards(
     ] = None,
     limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of cards to return.")] = 50,
     offset: Offset = 0,
+    as_of: AsOf = None,
 ):
     """List cards, oldest id first. Expired cards are included until they are deleted."""
-    with _db_conn() as conn:
+    with _read_conn() as conn:
         return list_memory_cards(
             conn, entity=entity, kind=kind,
-            source_frame_id=source_frame_id, limit=limit, offset=offset,
+            source_frame_id=source_frame_id, limit=limit, offset=offset, as_of=as_of,
         )
 
 
@@ -622,7 +792,7 @@ def route_list_memory_cards(
     "/memory/profile",
     tags=["Memory cards"],
     summary="Recall what is known about an entity",
-    responses=api_docs.responses(api_docs.PROFILE),
+    responses=api_docs.responses(api_docs.PROFILE, api_docs.BAD_AS_OF),
 )
 def route_memory_profile(
     entity: Annotated[
@@ -633,15 +803,17 @@ def route_memory_profile(
         ),
     ],
     include_expired: Annotated[bool, Query(description="Include cards past their expiry time.")] = False,
+    as_of: AsOf = None,
 ):
     """Group an entity's cards by slot, highest confidence first, and list up to 10 source frames.
 
     `contradiction` is true when a slot holds two or more different values with a confidence of
-    at least 0.5. An unknown entity returns empty lists, not a 404.
+    at least 0.5. An unknown entity returns empty lists, not a 404. With `as_of`, expiry is
+    judged at that time.
     """
-    with _db_conn() as conn:
+    with _read_conn() as conn:
         return get_entity_profile(
-            conn, entity, include_expired=include_expired,
+            conn, entity, include_expired=include_expired, as_of=as_of,
         )
 
 
@@ -652,7 +824,10 @@ def route_memory_profile(
     responses=api_docs.responses({"deleted": 3}),
 )
 def route_delete_expired_memory_cards():
-    """Permanently delete every card past its expiry time, for all entities. Returns how many."""
+    """Delete every card past its expiry time, for all entities. Returns how many.
+
+    Reads with an earlier `as_of` still return them.
+    """
     with _db_conn() as conn:
         deleted = delete_expired_cards(conn)
         return {"deleted": deleted}
@@ -677,7 +852,9 @@ def route_get_memory_card(card_id: CardId):
     "/memory/extract/{frame_id}",
     tags=["Memory cards"],
     summary="Extract memory cards from a frame",
-    responses=api_docs.responses(api_docs.EXTRACTION, api_docs.FRAME_NOT_FOUND),
+    responses=api_docs.responses(
+        api_docs.EXTRACTION, api_docs.FRAME_NOT_FOUND | api_docs.FRAME_PURGED,
+    ),
 )
 def route_extract_memories(frame_id: FrameId):
     """Ask the LLM for the facts in a stored frame and save them as cards.
@@ -686,10 +863,7 @@ def route_extract_memories(frame_id: FrameId):
     the same fact twice.
     """
     with _db_conn() as conn:
-        frame = get_frame(conn, frame_id)
-        if frame is None:
-            raise HTTPException(status_code=404, detail="Frame not found")
-
+        frame = _require_frame(conn, frame_id, payload=True)
         card_ids = create_cards_from_llm(
             conn, llm_provider, frame["content"], frame_id,
         )
@@ -703,7 +877,7 @@ def route_extract_memories(frame_id: FrameId):
     responses=api_docs.responses({"deleted": True}, api_docs.CARD_NOT_FOUND),
 )
 def route_delete_memory_card(card_id: CardId):
-    """Permanently delete one card. Its source frame is kept."""
+    """Delete one card. Its source frame is kept, and reads with an earlier `as_of` still return it."""
     with _db_conn() as conn:
         deleted = delete_memory_card(conn, card_id)
         if not deleted:
