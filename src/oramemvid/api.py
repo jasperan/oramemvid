@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
+import httpx
 import oracledb
 from fastapi import FastAPI, File, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -18,7 +19,7 @@ from oramemvid.config import get_settings
 from oramemvid.db import close_pool, get_capabilities, get_pool, init_schema
 from oramemvid.embeddings import get_embedding_provider
 from oramemvid.entity_profile import get_entity_profile
-from oramemvid.errors import database_unavailable
+from oramemvid.errors import TextTooLongError, explain
 from oramemvid.frames import count_frames, delete_frame, get_frame, list_frames
 from oramemvid.ingest import ingest_file, ingest_text
 from oramemvid.llm import get_llm_provider
@@ -298,11 +299,13 @@ app = FastAPI(
 
 
 @app.exception_handler(oracledb.Error)
-async def database_error(_request: Request, exc: oracledb.Error):
-    detail = database_unavailable(exc)
-    if detail is None:
+@app.exception_handler(httpx.HTTPError)
+async def explain_failure(_request: Request, exc: Exception):
+    explained = explain(exc)
+    if explained is None:
         raise exc
-    return JSONResponse({"detail": detail}, status_code=503)
+    status = 422 if isinstance(explained, TextTooLongError) else 503
+    return JSONResponse({"detail": str(explained)}, status_code=status)
 
 
 @app.middleware("http")
@@ -406,7 +409,8 @@ PointInTime = "A `commit_seq`, or an ISO date or datetime."
     tags=["Ingest"],
     summary="Store text",
     responses=api_docs.responses(
-        api_docs.INGEST_TEXT, api_docs.LENGTH_REQUIRED | api_docs.TEXT_TOO_LARGE,
+        api_docs.INGEST_TEXT,
+        api_docs.LENGTH_REQUIRED | api_docs.TEXT_TOO_LARGE | api_docs.TEXT_TOO_LONG,
     ),
 )
 def route_ingest_text(req: IngestTextRequest):
@@ -437,7 +441,8 @@ def route_ingest_text(req: IngestTextRequest):
     summary="Upload a file",
     responses=api_docs.responses(
         api_docs.INGEST_FILE,
-        api_docs.LENGTH_REQUIRED | api_docs.FILE_TOO_LARGE | api_docs.UNSUPPORTED_FILE,
+        api_docs.LENGTH_REQUIRED | api_docs.FILE_TOO_LARGE | api_docs.UNSUPPORTED_FILE
+        | api_docs.TEXT_TOO_LONG,
     ),
 )
 def route_ingest_file(
@@ -924,10 +929,7 @@ def route_list_documents(
     limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of documents to return.")] = 20,
     offset: Offset = 0,
 ):
-    """List uploaded files, oldest id first. Each changed version of a file is a row of its own.
-
-    `total_frames` counts the frames that are still current.
-    """
+    """List uploaded files, oldest id first. Each changed version of a file is a row of its own."""
     with _db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute("""

@@ -25,6 +25,7 @@ import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
+import httpx
 import oracledb
 from mcp.server.mcpserver import MCPServer
 
@@ -32,7 +33,7 @@ from oramemvid.config import Settings, get_settings
 from oramemvid.db import get_capabilities, get_pool, init_schema
 from oramemvid.embeddings import EmbeddingProvider, get_embedding_provider
 from oramemvid.entity_profile import get_entity_profile
-from oramemvid.errors import database_unavailable
+from oramemvid.errors import ServiceUnavailableError, explain
 from oramemvid.frames import get_frame, list_frames
 from oramemvid.ingest import ingest_text
 from oramemvid.llm import get_llm_provider
@@ -88,11 +89,11 @@ def _run(callback):
         with pool.acquire() as conn:
             _ensure_schema(conn)
             return callback(conn)
-    except oracledb.Error as exc:
-        detail = database_unavailable(exc)
-        if detail is None:
+    except (oracledb.Error, httpx.HTTPError) as exc:
+        explained = explain(exc)
+        if explained is None:
             raise
-        raise ConnectionError(detail) from exc
+        raise explained from exc
 
 
 def create_server(name: str = "oramemvid") -> MCPServer:
@@ -109,7 +110,7 @@ def create_server(name: str = "oramemvid") -> MCPServer:
         # which can happen inside a worker thread.
         try:
             _run(lambda _conn: None)
-        except ConnectionError as exc:
+        except ServiceUnavailableError as exc:
             logger.warning("%s", exc)
         _provider_obj()
         yield
@@ -375,7 +376,7 @@ def create_server(name: str = "oramemvid") -> MCPServer:
                 "database": "connected",
                 "capabilities": get_capabilities().as_dict(),
             })
-        except (oracledb.Error, ConnectionError, ValueError) as exc:  # pragma: no cover - defensive
+        except (oracledb.Error, ServiceUnavailableError, ValueError) as exc:  # pragma: no cover - defensive
             return {"status": "degraded", "database": str(exc)}
 
     return server

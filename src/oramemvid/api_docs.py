@@ -18,7 +18,7 @@ Start here:
 
 A delete hides a frame from current memory and keeps it in history. Only `POST /frames/{frame_id}/purge` erases text, and it cannot be undone.
 
-The API has no authentication. Keep it on a trusted network. When the database cannot be reached, every route except `/health` answers 503.
+The API has no authentication. Keep it on a trusted network. When the database or Ollama cannot be reached, a route that needs it answers 503 and names it.
 """
 
 TAGS = [
@@ -274,6 +274,12 @@ BAD_AS_OF = {
 CARD_NOT_FOUND = {404: ("No memory card has this id", "Memory card not found")}
 BAD_FILTER = {
     400: ("A time, tag or kind filter or `as_of` is invalid", "Tag filters must use key=value syntax"),
+}
+TEXT_TOO_LONG = {
+    422: (
+        "The request is not valid, or a text is longer than the embedding model accepts",
+        "The text is longer than the embedding model accepts",
+    ),
 }
 LENGTH_REQUIRED = {
     411: ("The request has no Content-Length header", "Content-Length header is required"),
