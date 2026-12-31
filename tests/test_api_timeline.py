@@ -1,5 +1,6 @@
 """HTTP contract of the timeline routes and of `as_of`, with the core replaced by fakes."""
 
+import httpx
 import oracledb
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -142,6 +143,27 @@ async def test_database_down_is_503_with_the_reason(monkeypatch, client):
     response = await client.get("/timeline")
     assert response.status_code == 503
     assert "Oracle Database is unavailable: DPY-6005" in response.json()["detail"]
+
+
+async def test_a_text_the_model_cannot_embed_is_422_and_says_what_to_change(monkeypatch, conn, client):
+    monkeypatch.setattr(api, "ingest_text", _raiser(
+        "ORA-54401: ONNX runtime error: Attempting to broadcast an axis by a dimension other than 1. 512 by 1464"
+    ))
+    response = await client.post("/ingest/text", json={"text": "x", "uri": "notes://a"})
+    assert response.status_code == 422
+    assert "Lower ORAMEMVID_CHUNK_SIZE" in response.json()["detail"]
+
+
+async def test_ollama_down_is_503_and_is_not_blamed_on_the_database(monkeypatch, conn, client):
+    def refuse(**_kwargs):
+        raise httpx.ConnectError("[Errno 111] Connection refused")
+
+    monkeypatch.setattr(api, "ingest_text", refuse)
+    response = await client.post(
+        "/ingest/text", json={"text": "x", "uri": "notes://a", "extract_memories": True},
+    )
+    assert response.status_code == 503
+    assert "Ollama request failed: [Errno 111]" in response.json()["detail"]
 
 
 async def test_a_failed_statement_is_not_reported_as_an_outage(monkeypatch, conn, client):
