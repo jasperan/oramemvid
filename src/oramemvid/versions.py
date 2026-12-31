@@ -11,6 +11,7 @@ from oramemvid.ledger import (
     Head,
     Point,
     frame_visible,
+    insert_rows,
     lock_head,
     next_ids,
     open_cursor,
@@ -111,12 +112,7 @@ def _store_payloads(
         }
         for payload_id, content_hash in zip(next_ids(cursor, "payloads_seq", len(missing)), missing)
     ]
-    if rows:
-        cursor.executemany(
-            "INSERT INTO payloads (payload_id, content_hash, content, embedding) "
-            "VALUES (:payload_id, :content_hash, :content, :embedding)",
-            rows,
-        )
+    insert_rows(cursor, "payloads", ("payload_id", "content_hash", "content", "embedding"), rows)
     return payload_ids | {row["content_hash"]: row["payload_id"] for row in rows}, set(missing)
 
 
