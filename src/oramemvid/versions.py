@@ -99,7 +99,7 @@ def fit_to_model(
     conn: oracledb.Connection, texts: list[str], provider: EmbeddingProvider,
     llm: LLMProvider | None = None, overlap: int = 0,
 ) -> tuple[list[str], Prepared]:
-    """Halve each text until the embedding model takes every piece, and embed the new ones.
+    """Cut each text in two until the embedding model takes every piece, and embed the new ones.
 
     The model itself is asked, so no tokenizer is needed and the same texts always give the same
     pieces. A piece that is stored was taken before and is not embedded again.

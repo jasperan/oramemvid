@@ -329,7 +329,10 @@ async def reject_large_upload_requests(request: Request, call_next):
 
 class IngestTextRequest(BaseModel):
     text: str = Field(
-        description="Text to store. Split into frames of ORAMEMVID_CHUNK_SIZE words (512 by default).",
+        description=(
+            "Text to store. Longer text is cut into frames of at most ORAMEMVID_CHUNK_SIZE words "
+            "(512 by default), between paragraphs where possible."
+        ),
         examples=["Oracle supports vector embeddings natively."],
     )
     uri: str = Field(
