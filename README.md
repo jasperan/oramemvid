@@ -1,26 +1,96 @@
 # oramemvid
 
-AI memory layer for agents, backed by Oracle Database. Inspired by [memvid](https://github.com/memvid/memvid).
+Agent memory you can rewind, inside Oracle Database.
 
-Replaces memvid's custom `.mv2` binary format with Oracle AI Vector Search, Oracle Text, and in-database ONNX embeddings. Your data never needs to leave the database.
+oramemvid keeps what an AI agent learns as an append-only sequence of **Smart Frames**. When a fact changes, a new frame supersedes the old one and both stay, so you can read memory as it was at any commit.
 
-See what it does and whether it suits you at [jasperan.github.io/oramemvid](https://jasperan.github.io/oramemvid/).
+[Play with the timeline](https://jasperan.github.io/oramemvid/) on the website, or run it: an agent learns where a service runs, the service moves, and you rewind to see both.
 
-[![recall_entity for checkout-api returns two region cards, eu-frankfurt-1 at confidence 0.95 and us-ashburn-1 at 0.70, flagged as a contradiction](docs/oramemvid-launch.jpg)](docs/oramemvid-launch.mp4)
+```bash
+uv run python examples/rewind.py
+```
 
-[Watch the 60-second film](docs/oramemvid-launch.mp4) (MP4, 6 MB)
+```text
+Timeline
+  commit 1    put       frame 1    Runbook
+  commit 2    put       frame 2    On-call
+  commit 3    put       frame 3    Freeze
+  commit 4    put       frame 4    Runbook, supersedes frame 1
+  commit 5    put       frame 5    Handover
+  commit 6    tombstone frame 6    Freeze, deletes frame 3
 
-## Features
+Memory as of commit 3
+  Which region does checkout-api run in?
+  > checkout-api runs in us-ashburn-1.
+  frame 1    Runbook   checkout-api runs in us-ashburn-1.
+  frame 2    On-call   Priya is on call for checkout-api this week.
+  frame 3    Freeze    No checkout-api deploys during the holiday freeze.
 
-- **Frame storage**: Append-only content chunks with SHA-256 deduplication
-- **Memory cards**: Structured entity/slot/value knowledge extracted by LLM
-- **Hybrid search**: Oracle Text + Vector similarity (HNSW), fused with reciprocal rank fusion
-- **In-database embeddings**: ONNX model runs inside Oracle via `VECTOR_EMBEDDING()`
-- **Document ingestion**: PDF, DOCX, XLSX, PPTX, TXT
-- **REST API**: FastAPI endpoints to ingest, search, read and delete, with interactive docs at `/docs`
-- **MCP server**: native agent memory backend over the Model Context Protocol (stdio)
-- **Entity memory profiles**: consolidated, confidence-ranked "what do I know about X?" recall
-  with contradiction detection and temporal-memory (expiry-aware) hygiene
+Memory as of commit 6
+  Which region does checkout-api run in?
+  > checkout-api runs in eu-frankfurt-1.
+  frame 2    On-call   Priya is on call for checkout-api this week.
+  frame 4    Runbook   checkout-api runs in eu-frankfurt-1.
+  frame 5    Handover  Priya is on call for checkout-api this week.
+
+Changes from commit 3 to 6
+  added      demo://checkout-api/handover
+  superseded demo://checkout-api/runbook
+  removed    demo://checkout-api/freeze
+
+History of the runbook
+  commit 1    put        frames [1]
+  commit 4    put        frames [4]
+
+Verify: ok=True, 6 commits, 6 frames, 4 stored texts
+```
+
+## Smart Frames
+
+The idea comes from [Memvid](https://github.com/memvid/memvid). Its README puts it like this:
+
+> Memvid draws inspiration from video encoding, not to store video, but to organize AI memory as an append-only, ultra-efficient sequence of Smart Frames.
+
+oramemvid builds that idea on database tables. It shares no code or file format with Memvid.
+
+- **Frame**: one piece of text from one source, with a time and a checksum. It never changes after it is committed; whether it is current follows from the frames after it.
+- **Commit**: one ingest, change, delete or purge, or one write of memory cards. Commits are numbered in order, and each carries the checksum of the one before.
+- **Change**: new text at the same URI supersedes the old frames as a whole. Search returns the new text; a rewind returns the old.
+- **Repeat**: the same text from another source is a new frame that points at the text and embedding already stored, the way a held picture is not drawn twice.
+- **Delete**: adds a tombstone. The frame leaves current memory and stays in the past.
+- **Purge**: erases the text and its embedding, at every point in time. The frame's header stays, so the timeline still verifies.
+
+Search, frame and card lists and entity recall take `as_of`: a commit number or an ISO time. A
+time without a zone is UTC.
+
+### What keeps history intact
+
+- `commits` and `frames` are Oracle immutable tables: the database rejects UPDATE and DELETE on them,
+  also from the schema owner.
+- Stored texts and memory cards sit in ordinary tables, because an immutable table cannot hold a
+  vector and a purge must be able to erase. Triggers reject every other change.
+- `verify` recomputes the text hashes, frame and card checksums and the commit chain, and names the
+  first broken link. It does not cover embeddings.
+
+This protects against mistakes, not against whoever owns the schema: the owner can still drop the
+tables or disable the triggers.
+
+A purge erases every copy of a text, since equal texts are stored once. URIs and titles stay, so
+keep private data out of them.
+
+### Memvid or oramemvid?
+
+| | Memvid | oramemvid |
+|---|---|---|
+| Memory lives in | One portable `.mv2` file | Tables in Oracle Database |
+| You run | Nothing: it is a library | A database, for example the free container |
+| Languages | Rust, Node.js, Python and a CLI | Python, REST and MCP |
+| Rewound search | Leaves out frames that were superseded later | Includes them |
+| Branches | Listed in its README | None |
+
+Choose Memvid when you want a single file to copy, share or ship inside an app, with no database to run. Choose oramemvid when your data already lives in Oracle Database, or when an earlier view must include facts that were replaced later.
+
+The rewound search row comes from reading `get_replay_frame_ids` in Memvid's source at commit `e6bd9f7`, not from running it.
 
 ## Quick Start
 
@@ -31,7 +101,7 @@ docker compose up -d --wait
 
 # Install dependencies into a managed virtualenv.
 # The oracle-onnx extra supports the default embedding provider.
-uv sync --extra dev --extra oracle-onnx
+uv sync --extra dev --extra mcp --extra oracle-onnx
 
 # Create .env. The example values match the Docker database.
 cp .env.example .env
@@ -40,38 +110,55 @@ cp .env.example .env
 # which can take several minutes.
 uv run python -m oramemvid.db
 
+# Teach, change, rewind
+uv run python examples/rewind.py
+
 # Run API
 uv run uvicorn oramemvid.api:app --reload --port 8000
 ```
 
 Open <http://localhost:8000/docs> to browse and try every endpoint.
 
+The example leaves its frames in your database, as everything here does. Running it again first
+deletes the earlier ones from current memory, so the numbers change and the story does not.
+
+**Upgrading an earlier database:** the first start copies existing frames, documents and memory cards
+into the timeline, checks the copy, and then drops the old tables. Back up first.
+
 ## API Examples
 
 ```bash
-# Ingest text
+# Store text, then change it at the same URI
 curl -X POST http://localhost:8000/ingest/text \
   -H "Content-Type: application/json" \
-  -d '{"text": "Oracle supports vector embeddings natively.", "uri": "test://example"}'
+  -d '{"text": "checkout-api runs in us-ashburn-1.", "uri": "notes://checkout-api"}'
+curl -X POST http://localhost:8000/ingest/text \
+  -H "Content-Type: application/json" \
+  -d '{"text": "checkout-api runs in eu-frankfurt-1.", "uri": "notes://checkout-api"}'
 
-# Hybrid search
-curl "http://localhost:8000/search?query=vector+embeddings&mode=hybrid&top_k=5"
+# Search now, then as of commit 1 (on a new database; GET /timeline lists yours)
+curl "http://localhost:8000/search?query=checkout+region&top_k=5"
+curl "http://localhost:8000/search?query=checkout+region&top_k=5&as_of=1"
+
+# Every commit, one source's versions, and what changed between two commits
+curl "http://localhost:8000/timeline"
+curl "http://localhost:8000/timeline/history?uri=notes://checkout-api"
+curl "http://localhost:8000/timeline/diff?from=1&to=2"
+
+# Recompute every checksum
+curl "http://localhost:8000/timeline/verify"
+
+# Delete a frame (it stays in the past), or erase its text for good
+curl -X DELETE http://localhost:8000/frames/2
+curl -X POST http://localhost:8000/frames/2/purge
 
 # Upload a PDF and extract memory cards from it
 curl -X POST "http://localhost:8000/ingest/file?extract_memories=true" \
   -F "file=@document.pdf"
 
-# List memory cards
-curl "http://localhost:8000/memory?entity=Oracle"
-
-# Entity memory profile (recall: what do I know about X?)
-curl "http://localhost:8000/memory/profile?entity=Oracle"
-
-# Health check
-curl http://localhost:8000/health
-
-# Delete expired memory cards (temporal hygiene)
-curl -X DELETE http://localhost:8000/memory/expired
+# Memory cards, and everything known about one entity
+curl "http://localhost:8000/memory?entity=checkout-api"
+curl "http://localhost:8000/memory/profile?entity=checkout-api"
 ```
 
 The two `/memory` reads stay empty until something creates memory cards: ingest with
@@ -94,14 +181,20 @@ Tools exposed over stdio:
 
 | Tool | Purpose |
 |------|---------|
-| `ingest_text` | store a text snippet as frames (optional LLM memory extraction) |
-| `search` | hybrid/text/vector frame search with filters |
+| `ingest_text` | store text as frames, superseding what is at the same URI (optional LLM memory extraction) |
+| `search` | hybrid/text/vector frame search with filters, now or `as_of` |
+| `timeline` | commits in order, with the frames and cards each added |
+| `frame_history` | every version of one URI |
+| `memory_diff` | what was added, superseded and removed between two points |
+| `verify_timeline` | recompute every checksum |
 | `remember` | store a structured memory card |
-| `recall_entity` | consolidated entity profile (cards + contradictions + sources) |
+| `recall_entity` | consolidated entity profile (cards + contradictions + sources), now or `as_of` |
 | `list_memory_cards` / `get_memory_card` | card queries |
 | `list_frames` / `get_frame` | frame queries |
-| `delete_expired_cards` | temporal-memory hygiene |
+| `delete_expired_cards` | take expired cards out of current memory |
 | `health` | DB connectivity + Oracle capabilities |
+
+Purge is left out on purpose: an agent cannot erase memory for good over MCP.
 
 The server bootstraps the schema (and in-database ONNX model) on startup, the
 same way the REST API lifespan does. Point any MCP client at it, for example:
@@ -127,19 +220,28 @@ all structured cards about an entity:
   distinct values with a confidence of at least 0.5 (e.g. hometown = "London" vs "Venice")
 - backing source frames listed (up to 10)
 - expired cards excluded by default (`include_expired=true` to include them)
+- `as_of` for what was known at an earlier point, with expiry judged at that time
 
-`DELETE /memory/expired` removes cards whose `expires_at` has passed.
+A card linked to a frame leaves current memory when that frame's text is no longer current.
+`DELETE /memory/expired` takes out cards whose `expires_at` has passed. Earlier views keep both.
+
+[Watch the 60-second film](docs/oramemvid-launch.mp4) (MP4, 6 MB) about cards, contradictions and
+search. It was made before the timeline.
 
 ## Architecture
 
 | Component | Oracle Feature |
 |-----------|---------------|
-| Frame storage | `CLOB` + `VECTOR(384)` columns |
+| Commits and frames | Immutable tables; each commit carries the previous checksum |
+| Stored texts | `CLOB` (SecureFiles, compressed) + `VECTOR(384)`, one row per distinct SHA-256 |
+| Memory cards | Append-only table, guarded by a trigger |
 | Text search | Oracle Text `CONTAINS`, ranked by `SCORE` |
 | Vector search | `VECTOR_DISTANCE` with HNSW index |
 | Embeddings | In-database `VECTOR_EMBEDDING()` via ONNX |
-| Deduplication | SHA-256 content hashing with unique constraints |
-| Transactions | Oracle ACID (replaces memvid's custom WAL) |
+| Commit order | A row lock on `timeline_head` |
+
+Texts are stored with `COMPRESS MEDIUM`. On Enterprise Edition that belongs to the Advanced
+Compression option; set `ORAMEMVID_COMPRESS_PAYLOADS=false` before the first start to do without it.
 
 ## Configuration
 
@@ -159,6 +261,7 @@ All settings via environment variables with `ORAMEMVID_` prefix:
 | `ORAMEMVID_CHUNK_OVERLAP` | `50` | Overlap words; must be smaller than chunk size |
 | `ORAMEMVID_MAX_UPLOAD_BYTES` | `52428800` | Maximum `/ingest/file` upload size |
 | `ORAMEMVID_ALLOWED_UPLOAD_EXTENSIONS` | `.txt,.pdf,.docx,.xlsx,.pptx` | Upload extension allowlist |
+| `ORAMEMVID_COMPRESS_PAYLOADS` | `True` | Compress stored text; read when the tables are created |
 | `ORAMEMVID_REQUIRE_ORACLE_TEXT` | `False` | Refuse to start without the Oracle Text index |
 | `ORAMEMVID_REQUIRE_VECTOR_INDEX` | `False` | Refuse to start without the HNSW index |
 
