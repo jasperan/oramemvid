@@ -36,8 +36,8 @@ def test_frames_columns(db_conn):
     )
     cols = [r[0] for r in cursor.fetchall()]
     expected = [
-        "FRAME_ID", "URI", "TITLE", "CONTENT", "CONTENT_HASH",
-        "ENCODING", "DOC_ID", "TAGS", "EMBEDDING", "CREATED_AT",
+        "FRAME_ID", "COMMIT_SEQ", "URI", "TITLE", "TAGS", "SOURCE_URI", "CHUNK_INDEX", "DOC_ID",
+        "PAYLOAD_ID", "CONTENT_HASH", "SUPERSEDES", "OP", "CREATED_AT", "CHECKSUM",
     ]
     assert cols == expected
 
