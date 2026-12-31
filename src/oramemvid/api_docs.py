@@ -3,7 +3,7 @@
 DESCRIPTION = """\
 Memory is an append-only timeline. Four things are stored:
 
-- **Commit**: one ingest, replacement or delete, numbered in order by `commit_seq`.
+- **Commit**: one change to memory, such as an ingest, a replacement or a delete, numbered in order by `commit_seq`.
 - **Frame**: one chunk of text from a document or a text snippet, with its embedding. It never changes; a newer frame can supersede it.
 - **Memory card**: one entity/slot/value fact with a confidence score, usually extracted from a frame by an LLM.
 - **Document**: one uploaded file.
@@ -105,6 +105,7 @@ TIMELINE = [
                 "preview": "Deploy checkout-api to eu-frankfurt-1.",
             }
         ],
+        "cards": [],
     }
 ]
 
@@ -113,22 +114,28 @@ HISTORY = [
         "commit_seq": 2,
         "committed_at": "2026-05-01T09:00:00.000000",
         "op": "put",
+        "title": "Runbook",
         "frame_ids": [4],
-        "content": "Deploy checkout-api to us-ashburn-1.",
+        "content_hash": _HASH,
+        "preview": "Deploy checkout-api to us-ashburn-1.",
+        "purged": False,
     },
     {
         "commit_seq": 3,
         "committed_at": _CREATED,
         "op": "put",
+        "title": "Runbook",
         "frame_ids": [5],
-        "content": "Deploy checkout-api to eu-frankfurt-1.",
+        "content_hash": "9f3a1c5e7b2d4f6081a3c5e7092b4d6f8a1c3e5f7092b4d6f8a1c3e5f7092b4d",
+        "preview": "Deploy checkout-api to eu-frankfurt-1.",
+        "purged": False,
     },
 ]
 
 DIFF = {
     "from": 2,
     "to": 3,
-    "added": [],
+    "added": [{"uri": "notes://oncall", "title": "On call", "frame_ids": [6]}],
     "superseded": [{"uri": "notes://runbook", "old_frame_ids": [4], "new_frame_ids": [5]}],
     "removed": [],
 }
@@ -136,10 +143,12 @@ DIFF = {
 VERIFY = {
     "ok": True,
     "commits_checked": 3,
-    "frames_checked": 5,
-    "payloads_checked": 5,
+    "frames_checked": 6,
+    "cards_checked": 2,
+    "payloads_checked": 6,
     "purged": 0,
     "first_error": None,
+    "head": {"commit_seq": 3, "checksum": _CHECKSUM},
 }
 
 
@@ -167,6 +176,7 @@ CARD = {
     "confidence": 0.95,
     "created_at": _CREATED,
     "expires_at": None,
+    "commit_seq": 2,
 }
 
 
@@ -248,6 +258,12 @@ def responses(example, errors: dict[int, tuple[str, str]] | None = None) -> dict
 FRAME_NOT_FOUND = {404: ("No frame has this id", "Frame not found")}
 FRAME_PURGED = {
     410: ("The frame was purged", "Frame 5 was purged: its text and embedding are gone"),
+}
+NO_TEXT = {
+    409: ("The frame is a tombstone", "Frame 9 is a tombstone: it marks a delete and has no text"),
+}
+NOT_CURRENT = {
+    409: ("The frame is not current", "Frame 4 is superseded: only a current frame can back new cards"),
 }
 URI_NOT_FOUND = {
     404: ("Nothing was ever stored at this URI", "Nothing was ever stored at URI 'notes://runbok'"),

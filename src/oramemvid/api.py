@@ -19,11 +19,12 @@ from oramemvid.db import close_pool, get_capabilities, get_pool, init_schema
 from oramemvid.embeddings import get_embedding_provider
 from oramemvid.entity_profile import get_entity_profile
 from oramemvid.errors import database_unavailable
-from oramemvid.frames import delete_frame, get_frame, list_frames
+from oramemvid.frames import count_frames, delete_frame, get_frame, list_frames
 from oramemvid.ingest import ingest_file, ingest_text
 from oramemvid.llm import get_llm_provider
 from oramemvid.memory_cards import (
     VALID_KINDS,
+    count_memory_cards,
     create_cards_from_llm,
     delete_expired_cards,
     delete_memory_card,
@@ -483,13 +484,23 @@ def route_ingest_file(
 # --- Frame routes ---
 
 
-def _require_frame(conn, frame_id: int, *, payload: bool = False) -> dict:
+def _require_frame(conn, frame_id: int) -> dict:
     frame = get_frame(conn, frame_id)
     if frame is None:
         raise HTTPException(status_code=404, detail="Frame not found")
-    if payload and frame["status"] == "purged":
+    return frame
+
+
+def _require_text(conn, frame_id: int) -> dict:
+    frame = _require_frame(conn, frame_id)
+    if frame["status"] == "purged":
         raise HTTPException(
             status_code=410, detail=f"Frame {frame_id} was purged: its text and embedding are gone",
+        )
+    if frame["op"] == "tombstone":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Frame {frame_id} is a tombstone: it marks a delete and has no text",
         )
     return frame
 
@@ -527,7 +538,8 @@ def route_get_frame(frame_id: FrameId):
     """Return one frame with its full text, whatever its `status`.
 
     `status` is `current`, `superseded` (`superseded_by` names the newer frame), `tombstoned`
-    or `purged`. A purged frame keeps its header, and its `content` is null.
+    or `purged`. A purged frame keeps its header, and its `content` is null. A frame with
+    `op: tombstone` marks a delete and never had text; `supersedes` names what it removed.
     """
     with _db_conn() as conn:
         return _require_frame(conn, frame_id)
@@ -560,20 +572,22 @@ def route_delete_frame(frame_id: FrameId):
     tags=["Frames"],
     summary="Erase a frame's text for good",
     responses=api_docs.responses(
-        {"purged": True}, api_docs.FRAME_NOT_FOUND | api_docs.FRAME_PURGED,
+        {"purged": True},
+        api_docs.FRAME_NOT_FOUND | api_docs.NO_TEXT | api_docs.FRAME_PURGED,
     ),
 )
 def route_purge_frame(frame_id: FrameId):
     """Permanently erase the frame's text and embedding, at every point in time.
 
     Cannot be undone. Identical text is stored once, so every frame with the same
-    `content_hash` loses it too. The frame's header and checksum stay, so the timeline still
-    verifies.
+    `content_hash` loses it too, and those still current leave current memory. The values of memory
+    cards extracted from it are erased as well. URI, title and checksum stay, so the timeline
+    still verifies.
     """
     with _db_conn() as conn:
+        _require_text(conn, frame_id)
         if not purge_frame(conn, frame_id):
-            _require_frame(conn, frame_id, payload=True)
-            raise HTTPException(status_code=409, detail=f"Frame {frame_id} could not be purged")
+            _require_text(conn, frame_id)
         return {"purged": True}
 
 
@@ -599,10 +613,11 @@ def route_timeline(
     limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of commits to return.")] = 50,
     reverse: Annotated[bool, Query(description="Newest commit first.")] = False,
 ):
-    """List commits, oldest first, each with the frames it added.
+    """List commits, oldest first, each with the frames and memory cards it added.
 
-    Every ingest, replacement and delete is one commit. A frame with `op: tombstone` marks a
-    delete, and `supersedes` names the frame it replaces.
+    Every ingest, replacement, delete and purge is one commit, and so is storing or deleting
+    cards. An entry with `op: tombstone` marks a delete: `supersedes` names what it removed, and
+    `preview` shows that text.
     """
     with _read_conn() as conn:
         return get_timeline(
@@ -620,7 +635,9 @@ def route_timeline_history(
     uri: Annotated[
         str,
         Query(
-            description="The URI given at ingest (exact match).",
+            description=(
+                "The URI given at ingest (exact match). For an uploaded file, `file://` and its name."
+            ),
             openapi_examples={"runbook": {"value": "notes://runbook"}},
         ),
     ],
@@ -643,7 +660,10 @@ def route_timeline_diff(
     from_seq: Annotated[str, Query(alias="from", description=f"Earlier point. {PointInTime}")],
     to_seq: Annotated[str, Query(alias="to", description=f"Later point. {PointInTime}")],
 ):
-    """Return what was added, superseded and removed after `from`, up to and including `to`."""
+    """Return the documents and snippets added, superseded and removed between the two points.
+
+    Something added and removed again in between is not listed. Memory cards are not compared.
+    """
     with _read_conn() as conn:
         return diff(conn, from_seq, to_seq)
 
@@ -853,17 +873,23 @@ def route_get_memory_card(card_id: CardId):
     tags=["Memory cards"],
     summary="Extract memory cards from a frame",
     responses=api_docs.responses(
-        api_docs.EXTRACTION, api_docs.FRAME_NOT_FOUND | api_docs.FRAME_PURGED,
+        api_docs.EXTRACTION,
+        api_docs.FRAME_NOT_FOUND | api_docs.NOT_CURRENT | api_docs.FRAME_PURGED,
     ),
 )
 def route_extract_memories(frame_id: FrameId):
     """Ask the LLM for the facts in a stored frame and save them as cards.
 
-    Needs a running Ollama server. Each call adds new cards, so calling it twice can store
+    Needs a running Ollama server. The frame must be current. Each call adds new cards, so calling it twice can store
     the same fact twice.
     """
     with _db_conn() as conn:
-        frame = _require_frame(conn, frame_id, payload=True)
+        frame = _require_text(conn, frame_id)
+        if frame["status"] != "current":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Frame {frame_id} is {frame['status']}: only a current frame can back new cards",
+            )
         card_ids = create_cards_from_llm(
             conn, llm_provider, frame["content"], frame_id,
         )
@@ -898,7 +924,10 @@ def route_list_documents(
     limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of documents to return.")] = 20,
     offset: Offset = 0,
 ):
-    """List uploaded files, oldest id first."""
+    """List uploaded files, oldest id first. Each changed version of a file is a row of its own.
+
+    `total_frames` counts the frames that are still current.
+    """
     with _db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -927,18 +956,14 @@ def route_list_documents(
     responses=api_docs.responses(api_docs.STATS),
 )
 def route_stats():
-    """Return the total number of stored rows of each type."""
+    """Count the frames and cards in current memory, and every document version ever uploaded."""
     with _db_conn() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM frames")
-        frame_count = cursor.fetchone()[0]
-        cursor.execute("SELECT COUNT(*) FROM memory_cards")
-        card_count = cursor.fetchone()[0]
         cursor.execute("SELECT COUNT(*) FROM documents")
         document_count = cursor.fetchone()[0]
         return {
-            "frame_count": frame_count,
-            "card_count": card_count,
+            "frame_count": count_frames(conn),
+            "card_count": count_memory_cards(conn),
             "document_count": document_count,
         }
 

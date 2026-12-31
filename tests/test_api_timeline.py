@@ -94,8 +94,7 @@ async def test_history_of_an_unknown_uri_is_404_and_names_it(monkeypatch, conn, 
 
 
 async def test_purged_payload_is_410(monkeypatch, conn, client):
-    _record(monkeypatch, "get_frame", {"frame_id": 5, "status": "purged", "content": None})
-    _record(monkeypatch, "purge_frame", False)
+    _record(monkeypatch, "get_frame", {"frame_id": 5, "op": "put", "status": "purged"})
     monkeypatch.setattr(api, "create_cards_from_llm", lambda *_: pytest.fail("extracted from nothing"))
 
     assert (await client.get("/frames/5")).json()["status"] == "purged"
@@ -103,6 +102,21 @@ async def test_purged_payload_is_410(monkeypatch, conn, client):
         response = await client.post(path)
         assert response.status_code == 410, path
         assert "Frame 5 was purged" in response.json()["detail"]
+
+
+async def test_a_frame_that_is_not_current_cannot_back_new_cards(monkeypatch, conn, client):
+    monkeypatch.setattr(api, "create_cards_from_llm", lambda *_: pytest.fail("asked the LLM"))
+    _record(monkeypatch, "get_frame", {"frame_id": 4, "op": "put", "status": "superseded"})
+    response = await client.post("/memory/extract/4")
+    assert response.status_code == 409
+    assert "Frame 4 is superseded" in response.json()["detail"]
+
+
+async def test_a_tombstone_has_nothing_to_purge(monkeypatch, conn, client):
+    _record(monkeypatch, "get_frame", {"frame_id": 9, "op": "tombstone", "status": "tombstoned"})
+    response = await client.post("/frames/9/purge")
+    assert response.status_code == 409
+    assert "Frame 9 is a tombstone" in response.json()["detail"]
 
 
 async def test_deleting_twice_says_the_frame_is_already_tombstoned(monkeypatch, conn, client):

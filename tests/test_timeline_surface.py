@@ -137,8 +137,13 @@ async def test_a_bad_as_of_is_400_and_quotes_the_value(client, as_of):
         ("/search", {"query": "x"}), ("/frames", {}), ("/memory", {}), ("/memory/profile", {"entity": "x"}),
     ):
         assert as_of in (await _get(client, path, status=400, **params, as_of=as_of))["detail"], path
-    assert as_of in (await _get(client, "/timeline", status=400, since=as_of))["detail"]
     assert as_of in (await _get(client, "/timeline/diff", status=400, **{"from": as_of, "to": 1}))["detail"]
+
+
+async def test_timeline_bounds_may_lie_past_the_end_but_must_be_points_in_time(client):
+    assert await _get(client, "/timeline", since="999999999") == []
+    for bad in ("yesterday", "-1"):
+        assert bad in (await _get(client, "/timeline", status=400, since=bad))["detail"]
 
 
 async def test_unknown_uri_and_frame_are_404(client, token):
@@ -171,8 +176,9 @@ def test_an_agent_can_rewind_over_stdio(settings, token):
             async def call(tool, **arguments):
                 result = await session.call_tool(tool, arguments)
                 assert not result.is_error, result.content
-                structured = result.structured_content
-                return structured["result"] if set(structured) == {"result"} else structured
+                if result.structured_content is not None:
+                    return result.structured_content["result"]
+                return json.loads(result.content[0].text)
 
             async def error(tool, **arguments):
                 result = await session.call_tool(tool, arguments)

@@ -291,7 +291,7 @@ def create_server(name: str = "oramemvid") -> MCPServer:
     @server.tool(
         name="timeline",
         description=(
-            "List commits in order with the frames each one added. Use it "
+            "List commits in order with the frames and cards each added. Use it "
             "when you do not know what changed, or to find a commit_seq for "
             "as_of. since and until take a commit_seq or ISO time. Set "
             "reverse for the latest changes first."
@@ -329,9 +329,10 @@ def create_server(name: str = "oramemvid") -> MCPServer:
     @server.tool(
         name="memory_diff",
         description=(
-            "Compare memory at two points: what was added, superseded and "
-            "removed between them. Use it to catch up since a known "
-            "commit_seq or ISO time."
+            "Compare stored text at two points (each a commit_seq or ISO "
+            "time): what was added, superseded and removed. Use it to catch "
+            "up since a known point. For facts, compare recall_entity with "
+            "and without as_of."
         ),
     )
     def memory_diff_tool(from_seq: int | str, to_seq: int | str) -> dict:
