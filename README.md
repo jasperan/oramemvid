@@ -66,7 +66,7 @@ time without a zone is UTC.
 ### What keeps history intact
 
 - `commits` and `frames` are Oracle immutable tables: the database rejects UPDATE and DELETE on them,
-  also from the schema owner.
+  even for the schema owner.
 - Stored texts and memory cards sit in ordinary tables, because an immutable table cannot hold a
   vector and a purge must be able to erase. Triggers reject every other change.
 - `verify` recomputes the text hashes, frame and card checksums and the commit chain, and names the
@@ -123,7 +123,8 @@ The example leaves its frames in your database, as everything here does. Running
 deletes the earlier ones from current memory, so the numbers change and the story does not.
 
 **Upgrading an earlier database:** the first start copies existing frames, documents and memory cards
-into the timeline, checks the copy, and then drops the old tables. Back up first.
+into the timeline, checks the copy, and then drops the old tables. Back up first. Versions that were
+stored side by side at one URI all stay current until you next write to that URI.
 
 ## API Examples
 
@@ -257,13 +258,16 @@ All settings via environment variables with `ORAMEMVID_` prefix:
 | `ORAMEMVID_OLLAMA_URL` | `http://localhost:11434` | Ollama API endpoint |
 | `ORAMEMVID_OLLAMA_MODEL` | `qwen3.5:9b` | LLM for memory extraction |
 | `ORAMEMVID_OLLAMA_EMBED_MODEL` | `all-minilm` | Embedding model when the provider is `ollama`; must output 384 dimensions (see [Bootstrap Notes](#bootstrap-notes)) |
-| `ORAMEMVID_CHUNK_SIZE` | `512` | Words per frame chunk |
+| `ORAMEMVID_CHUNK_SIZE` | `512` | Words per frame chunk; use `200` with the default model (see below) |
 | `ORAMEMVID_CHUNK_OVERLAP` | `50` | Overlap words; must be smaller than chunk size |
 | `ORAMEMVID_MAX_UPLOAD_BYTES` | `52428800` | Maximum `/ingest/file` upload size |
 | `ORAMEMVID_ALLOWED_UPLOAD_EXTENSIONS` | `.txt,.pdf,.docx,.xlsx,.pptx` | Upload extension allowlist |
 | `ORAMEMVID_COMPRESS_PAYLOADS` | `True` | Compress stored text; read when the tables are created |
 | `ORAMEMVID_REQUIRE_ORACLE_TEXT` | `False` | Refuse to start without the Oracle Text index |
 | `ORAMEMVID_REQUIRE_VECTOR_INDEX` | `False` | Refuse to start without the HNSW index |
+
+The default model accepts 512 tokens, which is fewer than 512 words, so a longer text is rejected with
+the default chunk size. Set `ORAMEMVID_CHUNK_SIZE=200` before you store documents.
 
 ## Testing
 
@@ -274,6 +278,9 @@ uv run pytest tests/ -v
 Pure unit tests run without Oracle. Tests that use `db_conn`, `db_pool`, or
 the `oracle` marker require a running Oracle 26ai Free instance; if Oracle is
 unavailable, those tests are skipped with the connection error.
+
+The timeline on the website is a recording, not a mock-up. `scripts/record_timeline.py` runs the example
+against a database and writes `site/timeline.js`. Use a new database if its commits should start at 1.
 
 ## Bootstrap Notes
 
