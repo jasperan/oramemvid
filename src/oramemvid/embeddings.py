@@ -131,13 +131,14 @@ def embed_text(conn: oracledb.Connection, provider: EmbeddingProvider, text: str
 
 
 def split_in_two(text: str, overlap: int = 0) -> list[str]:
-    """Halve a text the model rejected. The halves share up to ``overlap`` words.
+    """Halve a text the model rejected. The halves share ``overlap`` words.
 
+    Short texts share none, or dense text, which is halved many times, would be stored many times.
     A single word is cut after the punctuation closest to its middle, if there is any near it.
     """
     words = text.split()
     if len(words) > 1:
-        middle, shared = len(words) // 2, min(overlap, len(words) // 4)
+        middle, shared = len(words) // 2, overlap if len(words) >= 4 * overlap else 0
         start = middle - shared // 2
         return [" ".join(words[:start + shared]), " ".join(words[start:])]
     word = "".join(words)
