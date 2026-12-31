@@ -57,7 +57,8 @@ def test_text_of_any_kind_and_length_is_stored_with_default_settings(db_conn, on
     if len(text.split()) == 2:
         assert "".join(pieces).replace(" ", "") == text.replace(" ", "")
     else:
-        assert set(text.split()) <= {word for piece in pieces for word in piece.split()}
+        stored = [word for piece in pieces for word in piece.split()]
+        assert set(text.split()) <= set(stored) and len(stored) < 1.6 * len(text.split())
 
     again = ingest_text(db_conn, text, f"{ns}://doc", onnx)
     assert (again["commit_seq"], again["frame_ids"]) == (first["commit_seq"], first["frame_ids"])
@@ -97,7 +98,7 @@ def test_halves_share_words_and_a_word_is_cut_at_punctuation():
     words = [f"w{n}" for n in range(100)]
     left, right = split_in_two(" ".join(words), overlap=10)
     assert left.split() == words[:55] and right.split() == words[45:]
-    assert split_in_two("one two") == ["one", "two"]
+    assert split_in_two("one two three four", overlap=2) == ["one two", "three four"]
     assert split_in_two("東京の港。古い版") == ["東京の港。", "古い版"]
     assert split_in_two("ab") == ["a", "b"]
     with pytest.raises(TextTooLongError):
