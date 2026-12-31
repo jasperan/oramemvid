@@ -226,8 +226,11 @@ def verify(conn: oracledb.Connection) -> dict:
     """Recompute every payload hash, row checksum and commit checksum.
 
     ``first_error`` names the first broken link in commit order. Purged payloads are counted, not
-    errors, as long as a purge commit accounts for them. Embeddings are not covered. ``head`` is the
-    newest commit: keep its checksum elsewhere to prove later that history was not rewritten whole.
+    errors, as long as a purge commit accounts for them. ``head`` is the newest commit: keep its
+    checksum elsewhere to prove later that history was not rewritten whole.
+
+    This covers the content, metadata and order of memory. It does not cover what is derived from
+    the text: the embedding, and the number of parts it was computed from.
     """
     head_cursor = open_cursor(conn)
     head_cursor.execute("""
