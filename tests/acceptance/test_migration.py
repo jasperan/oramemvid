@@ -2,6 +2,10 @@
 
 import array
 import hashlib
+import os
+import subprocess
+import sys
+import time
 from datetime import datetime
 
 import oracledb
@@ -162,6 +166,57 @@ def test_two_processes_may_start_at_once(v1):
     run_threads(start, start, start, timeout=180)
     with v1.connect() as conn:
         _check(conn)
+
+
+@pytest.mark.parametrize("delay", [0.05, 0.3, 0.7, 1.2, 2.0, 3.0])
+def test_a_migration_killed_half_way_can_be_run_again(v1, delay):
+    """The whole process dies without a chance to clean up, at several points of the move."""
+    script = (
+        "import sys, oramemvid.db as db; from oramemvid.config import Settings; s = Settings(); "
+        "import oracledb; c = oracledb.connect(user=s.oracle_user, password=s.oracle_password, dsn=s.oracle_dsn); "
+        "print('ready', flush=True); db.init_schema(c, s); print('done', flush=True)"
+    )
+    env = dict(
+        os.environ,
+        ORAMEMVID_ORACLE_DSN=v1.settings.oracle_dsn, ORAMEMVID_ORACLE_USER=v1.settings.oracle_user,
+        ORAMEMVID_ORACLE_PASSWORD=v1.settings.oracle_password, ORAMEMVID_EMBEDDING_PROVIDER="ollama",
+    )
+    process = subprocess.Popen([sys.executable, "-c", script], env=env, stdout=subprocess.PIPE, text=True)
+    assert process.stdout.readline() == "ready\n"
+    time.sleep(delay)
+    process.kill()
+    process.wait(10)
+    with v1.connect() as conn:
+        init_schema(conn, v1.settings)
+        _check(conn)
+        init_schema(conn, v1.settings)
+        _check(conn)
+
+
+def test_v1_versions_of_one_uri_keep_their_ids_and_can_be_superseded(v1):
+    """Version 1 kept every text ever put at a URI. Which of them is current is not in the contract."""
+    provider = WordEmbedding()
+    with v1.connect() as conn:
+        cursor = conn.cursor()
+        texts = ["first draft", "second draft", "third draft"]
+        for minute, text in enumerate(texts):
+            cursor.setinputsizes(created_at=oracledb.DB_TYPE_TIMESTAMP)
+            cursor.execute(
+                "INSERT INTO frames (uri, content, content_hash, embedding, created_at) "
+                "VALUES ('v1://draft', :content, :hash, :embedding, :created_at)",
+                {
+                    "content": text, "hash": hashlib.sha256(text.encode()).hexdigest(),
+                    "embedding": array.array("f", word_vector(text)), "created_at": datetime(2026, 5, 1, 9, minute),
+                },
+            )
+        conn.commit()
+        init_schema(conn, v1.settings)
+        assert [get_frame(conn, frame_id)["content"] for frame_id in (6, 7, 8)] == texts
+        assert expected({"v1://draft": ["third draft"]}) <= stored(conn, "v1://draft")
+        assert verify(conn)["ok"]
+        ingest_text(conn, "fourth draft", "v1://draft", provider)
+        assert stored(conn, "v1://draft") == expected({"v1://draft": ["fourth draft"]})
+        assert verify(conn)["ok"]
 
 
 def test_an_empty_database_starts_with_an_empty_sound_timeline(private_schema):

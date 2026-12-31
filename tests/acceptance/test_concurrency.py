@@ -7,7 +7,7 @@ import pytest
 from oramemvid.frames import delete_frame
 from oramemvid.ingest import ingest_text
 from oramemvid.memory_cards import create_memory_card
-from oramemvid.timeline import get_history, verify
+from oramemvid.timeline import get_history, purge_frame, verify
 
 from .support import (
     BracketLLM, GatedEmbedding, WordEmbedding, commits, expected, frames, head, instant,
@@ -225,3 +225,35 @@ def test_a_past_view_never_changes_while_others_write(schema, conn, provider, ns
     _, checked = run_threads(writers, _writer(schema, read), timeout=180)
     assert checked > 0
     _assert_sound(conn, since)
+
+
+def test_verify_raises_no_false_alarm_while_others_write_delete_and_purge(schema, conn, provider, ns):
+    stop = threading.Event()
+
+    def write(name):
+        def run(own):
+            for turn in range(10):
+                put = ingest_text(own, f"[{ns} {name} t{turn}]", f"{ns}://{name}", provider, llm=BracketLLM())
+                if turn % 3 == 1:
+                    assert delete_frame(own, put["frame_ids"][0])
+                if turn % 3 == 2:
+                    assert purge_frame(own, put["frame_ids"][0])
+        return run
+
+    def check(own):
+        results = []
+        while not stop.is_set():
+            own.rollback()
+            results.append(verify(own))
+        return results
+
+    def writers():
+        try:
+            run_threads(*(_writer(schema, write(f"w{n}")) for n in range(4)))
+        finally:
+            stop.set()
+
+    _, results = run_threads(writers, _writer(schema, check), timeout=180)
+    assert results
+    assert [r for r in results if not r["ok"]] == []
+    assert verify(conn)["ok"]
