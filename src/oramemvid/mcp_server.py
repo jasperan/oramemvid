@@ -20,6 +20,8 @@ agents.
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -50,6 +52,10 @@ from oramemvid.timeline import diff, get_history, get_timeline, verify
 
 _settings: Settings | None = None
 _provider: EmbeddingProvider | None = None
+_schema_ready = False
+_schema_lock = threading.Lock()
+
+logger = logging.getLogger(__name__)
 
 
 def _settings_obj() -> Settings:
@@ -66,11 +72,21 @@ def _provider_obj() -> EmbeddingProvider:
     return _provider
 
 
+def _ensure_schema(conn) -> None:
+    """Bootstrap the schema (tables, indexes, ONNX model) once per process."""
+    global _schema_ready
+    with _schema_lock:
+        if not _schema_ready:
+            init_schema(conn, _settings_obj())
+            _schema_ready = True
+
+
 def _run(callback):
     """Run a database-backed operation on a pooled connection."""
     pool = get_pool(_settings_obj())
     try:
         with pool.acquire() as conn:
+            _ensure_schema(conn)
             return callback(conn)
     except oracledb.Error as exc:
         detail = database_unavailable(exc)
@@ -85,13 +101,16 @@ def create_server(name: str = "oramemvid") -> MCPServer:
 
     @asynccontextmanager
     async def lifespan(_server):
-        # Bootstrap the schema (tables, indexes, ONNX model) on startup,
-        # mirroring the REST API lifespan behavior. Also eagerly load the
-        # embedding provider here (single-threaded, deterministic) instead of
-        # on the first tool call, which can happen inside a worker thread.
-        pool = get_pool(settings)
-        with pool.acquire() as conn:
-            init_schema(conn, settings)
+        # Bootstrap the schema on startup, like the REST API. If the database
+        # is down, start anyway: an agent whose server exits only sees
+        # "connection closed", while a running one reports the reason and
+        # recovers. Also eagerly load the embedding provider here
+        # (single-threaded, deterministic) instead of on the first tool call,
+        # which can happen inside a worker thread.
+        try:
+            _run(lambda _conn: None)
+        except ConnectionError as exc:
+            logger.warning("%s", exc)
         _provider_obj()
         yield
 

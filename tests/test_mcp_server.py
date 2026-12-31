@@ -109,6 +109,29 @@ def test_parse_tags_rejects_malformed():
         parse_tag_filters(["naked"])
 
 
+def test_server_starts_and_explains_when_the_database_is_down(tmp_path):
+    """An agent must get a reason from the tool, not a closed connection."""
+    import asyncio
+    import os
+    import sys
+
+    from mcp import ClientSession, StdioServerParameters, stdio_client
+
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "oramemvid.mcp_server"], cwd=tmp_path,
+        env={**os.environ, "ORAMEMVID_ORACLE_DSN": "127.0.0.1:1/NOPE", "ORAMEMVID_ORACLE_PASSWORD": "x"},
+    )
+
+    async def run():
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.call_tool("timeline", {})
+            assert result.is_error
+            assert "Oracle Database is unavailable" in result.content[0].text
+
+    asyncio.run(run())
+
+
 # --- Live-Oracle end-to-end MCP tool tests ---
 
 
