@@ -7,6 +7,7 @@ services:
       ORACLE_PWD: oramemvid_dev
     volumes:
       - oracle_data:/opt/oracle/oradata
+      - ./docker/startup:/opt/oracle/scripts/startup:ro
     healthcheck:
       test: ["CMD", "sqlplus", "-L", "sys/oramemvid_dev@//localhost:1521/FREEPDB1 as sysdba", "@/dev/null"]
       interval: 30s

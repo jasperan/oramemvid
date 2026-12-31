@@ -19,8 +19,9 @@ Replaces memvid's custom `.mv2` binary format with Oracle AI Vector Search, Orac
 ## Quick Start
 
 ```bash
-# Start Oracle 26ai Free (if using Docker)
-docker compose up -d
+# Start Oracle 26ai Free (if using Docker) and wait until it is ready.
+# The first start creates the oramemvid user and reserves memory for the HNSW index.
+docker compose up -d --wait
 
 # Install dependencies into a managed virtualenv.
 # The oracle-onnx extra supports the default embedding provider.
@@ -71,7 +72,9 @@ oramemvid ships as a Model Context Protocol server so any MCP-capable agent
 (Claude, Codex, Cursor, ...) can use it as a native memory backend:
 
 ```bash
-uv sync --extra mcp
+# Keep oracle-onnx: uv sync removes extras you do not list, and the default
+# embedding provider needs it.
+uv sync --extra mcp --extra oracle-onnx
 uv run oramemvid-mcp
 ```
 

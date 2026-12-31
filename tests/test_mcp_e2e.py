@@ -30,7 +30,7 @@ def test_mcp_stdio_subprocess_roundtrip(db_pool, settings):
         "ORAMEMVID_ORACLE_DSN": settings.oracle_dsn,
         "ORAMEMVID_ORACLE_USER": settings.oracle_user,
         "ORAMEMVID_ORACLE_PASSWORD": settings.oracle_password,
-        "ORAMEMVID_EMBEDDING_PROVIDER": "sentence_transformers",
+        "ORAMEMVID_EMBEDDING_PROVIDER": settings.embedding_provider,
     })
 
     params = StdioServerParameters(
