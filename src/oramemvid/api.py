@@ -5,11 +5,14 @@ import tempfile
 import zipfile
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import PurePosixPath
+from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
+from oramemvid import api_docs
 from oramemvid.config import get_settings
 from oramemvid.db import close_pool, get_capabilities, get_pool, init_schema
 from oramemvid.embeddings import get_embedding_provider
@@ -18,6 +21,7 @@ from oramemvid.frames import delete_frame, get_frame, list_frames
 from oramemvid.ingest import ingest_file, ingest_text
 from oramemvid.llm import get_llm_provider
 from oramemvid.memory_cards import (
+    VALID_KINDS,
     create_cards_from_llm,
     delete_expired_cards,
     delete_memory_card,
@@ -268,7 +272,15 @@ async def lifespan(app: FastAPI):
     close_pool()
 
 
-app = FastAPI(title="oramemvid", version="0.1.0", lifespan=lifespan)
+app = FastAPI(
+    title="oramemvid",
+    version="0.1.0",
+    summary="Store, search and recall agent memory in Oracle Database",
+    description=api_docs.DESCRIPTION,
+    openapi_tags=api_docs.TAGS,
+    swagger_ui_parameters={"defaultModelsExpandDepth": 0},
+    lifespan=lifespan,
+)
 
 
 @app.middleware("http")
@@ -287,21 +299,89 @@ async def reject_large_upload_requests(request: Request, call_next):
     return await call_next(request)
 
 
-# --- Request models ---
+# --- Request models and parameters ---
 
 
 class IngestTextRequest(BaseModel):
-    text: str
-    uri: str
-    title: str | None = None
-    extract_memories: bool = False
+    text: str = Field(
+        description="Text to store. Split into frames of ORAMEMVID_CHUNK_SIZE words (512 by default).",
+        examples=["Oracle supports vector embeddings natively."],
+    )
+    uri: str = Field(
+        description="Your identifier for where the text came from.",
+        examples=["test://example"],
+    )
+    title: str | None = Field(
+        None,
+        description="Title for every frame. Defaults to `text (chunk N)`.",
+        examples=["Vector notes"],
+    )
+    extract_memories: bool = Field(
+        False,
+        description="Also extract memory cards from new frames. Needs a running Ollama server.",
+        examples=[False],
+    )
+
+
+FrameId = Annotated[int, Path(description="Frame id, as returned by ingest, search or `GET /frames`.")]
+CardId = Annotated[int, Path(description="Memory card id, as returned by `GET /memory`.")]
+Offset = Annotated[int, Query(ge=0, description="Rows to skip, for paging.")]
+SearchQuery = Annotated[
+    str,
+    Query(
+        description="What to look for.",
+        openapi_examples={"vector embeddings": {"value": "vector embeddings"}},
+    ),
+]
+TopK = Annotated[int, Query(ge=1, le=100, description="Maximum number of frames to return.")]
+TimeFrom = Annotated[
+    str | SkipJsonSchema[None],
+    Query(description="Only frames stored at or after this ISO date or datetime, such as `2026-05-03`."),
+]
+TimeTo = Annotated[
+    str | SkipJsonSchema[None],
+    Query(
+        description="Only frames stored up to this ISO date or datetime. A plain date includes that whole day.",
+    ),
+]
+TagFilters = Annotated[
+    list[str] | SkipJsonSchema[None],
+    Query(
+        description=(
+            "Only frames with these tags, each as `key=value`. Frames added through "
+            "`/ingest` have no tags; set them with `create_frame` in Python."
+        ),
+    ),
+]
+SourceEntity = Annotated[
+    str | SkipJsonSchema[None],
+    Query(description="Only frames that produced a memory card about this entity (exact match)."),
+]
+SourceKind = Annotated[
+    str | SkipJsonSchema[None],
+    Query(
+        description="Only frames that produced a memory card of this kind.",
+        json_schema_extra={"enum": sorted(VALID_KINDS)},
+    ),
+]
 
 
 # --- Ingest routes ---
 
 
-@app.post("/ingest/text")
+@app.post(
+    "/ingest/text",
+    tags=["Ingest"],
+    summary="Store text",
+    responses=api_docs.responses(
+        api_docs.INGEST_TEXT, api_docs.LENGTH_REQUIRED | api_docs.TEXT_TOO_LARGE,
+    ),
+)
 def route_ingest_text(req: IngestTextRequest):
+    """Split the text into frames, embed them and store them.
+
+    A chunk that is already stored is not stored again: its existing frame id is returned.
+    """
     with _db_conn() as conn:
         llm = llm_provider if req.extract_memories else None
         result = ingest_text(
@@ -317,11 +397,35 @@ def route_ingest_text(req: IngestTextRequest):
         return result
 
 
-@app.post("/ingest/file")
+@app.post(
+    "/ingest/file",
+    tags=["Ingest"],
+    summary="Upload a file",
+    responses=api_docs.responses(
+        api_docs.INGEST_FILE,
+        api_docs.LENGTH_REQUIRED | api_docs.FILE_TOO_LARGE | api_docs.UNSUPPORTED_FILE,
+    ),
+)
 def route_ingest_file(
-    file: UploadFile,
-    extract_memories: bool = Query(False),
+    file: Annotated[
+        UploadFile,
+        File(description="PDF, DOCX, XLSX, PPTX or UTF-8 TXT file, up to 50 MB by default."),
+    ],
+    extract_memories: Annotated[
+        bool,
+        Query(
+            description=(
+                "Also extract memory cards from new frames. Needs a running Ollama server. "
+                "Send it in the URL, not as a form field."
+            ),
+        ),
+    ] = False,
 ):
+    """Extract the file's text, split it into frames, embed them and store them.
+
+    A file that is already stored is not read again: the response has `skipped: true`
+    and no `frame_ids`.
+    """
     suffix = _validate_upload_suffix(file.filename)
     tmp_path = _write_upload_to_temp(file, suffix, settings.max_upload_bytes)
     try:
@@ -346,18 +450,32 @@ def route_ingest_file(
 # --- Frame routes ---
 
 
-@app.get("/frames")
+@app.get(
+    "/frames",
+    tags=["Frames"],
+    summary="List frames",
+    responses=api_docs.responses(api_docs.FRAME_LIST),
+)
 def route_list_frames(
-    limit: int = Query(20, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
-    doc_id: int | None = Query(None),
+    limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of frames to return.")] = 20,
+    offset: Offset = 0,
+    doc_id: Annotated[
+        int | None, Query(description="Only frames from this document."),
+    ] = None,
 ):
+    """List frames, oldest id first, without their text. Fetch one frame to read its content."""
     with _db_conn() as conn:
         return list_frames(conn, limit=limit, offset=offset, doc_id=doc_id)
 
 
-@app.get("/frames/{frame_id}")
-def route_get_frame(frame_id: int):
+@app.get(
+    "/frames/{frame_id}",
+    tags=["Frames"],
+    summary="Get a frame",
+    responses=api_docs.responses(api_docs.FRAME, api_docs.FRAME_NOT_FOUND),
+)
+def route_get_frame(frame_id: FrameId):
+    """Return one frame with its full text."""
     with _db_conn() as conn:
         frame = get_frame(conn, frame_id)
         if frame is None:
@@ -365,8 +483,14 @@ def route_get_frame(frame_id: int):
         return frame
 
 
-@app.delete("/frames/{frame_id}")
-def route_delete_frame(frame_id: int):
+@app.delete(
+    "/frames/{frame_id}",
+    tags=["Frames"],
+    summary="Delete a frame and its memory cards",
+    responses=api_docs.responses({"deleted": True}, api_docs.FRAME_NOT_FOUND),
+)
+def route_delete_frame(frame_id: FrameId):
+    """Permanently delete the frame and every memory card extracted from it."""
     with _db_conn() as conn:
         deleted = delete_frame(conn, frame_id)
         if not deleted:
@@ -377,17 +501,30 @@ def route_delete_frame(frame_id: int):
 # --- Search routes ---
 
 
-@app.get("/search")
+@app.get(
+    "/search",
+    tags=["Search"],
+    summary="Search frames",
+    responses=api_docs.responses(api_docs.search_results(0.0328), api_docs.BAD_FILTER),
+)
 def route_search(
-    query: str = Query(...),
-    mode: str = Query("hybrid", pattern="^(text|vector|hybrid)$"),
-    top_k: int = Query(10, ge=1, le=100),
-    time_from: str | None = Query(None),
-    time_to: str | None = Query(None),
-    tags: list[str] | None = Query(None, description="Tag filters as key=value"),
-    entity: str | None = Query(None),
-    kind: str | None = Query(None),
+    query: SearchQuery,
+    mode: Annotated[
+        Literal["hybrid", "text", "vector"],
+        Query(description="`text` matches keywords, `vector` matches meaning, `hybrid` combines both."),
+    ] = "hybrid",
+    top_k: TopK = 10,
+    time_from: TimeFrom = None,
+    time_to: TimeTo = None,
+    tags: TagFilters = None,
+    entity: SourceEntity = None,
+    kind: SourceKind = None,
 ):
+    """Return the best-matching frames, highest `score` first.
+
+    In `hybrid` mode the score comes from reciprocal rank fusion of both result lists, so it is
+    small and only useful for ordering. Do not compare scores between modes.
+    """
     if mode == "text":
         return _run_filtered_search(
             search_text, query, top_k, time_from, time_to, tags, entity, kind,
@@ -403,31 +540,47 @@ def route_search(
     )
 
 
-@app.get("/search/text")
+@app.get(
+    "/search/text",
+    tags=["Search"],
+    summary="Search frames by keyword",
+    responses=api_docs.responses(api_docs.search_results(5.0), api_docs.BAD_FILTER),
+)
 def route_search_text(
-    query: str = Query(...),
-    top_k: int = Query(10, ge=1, le=100),
-    time_from: str | None = Query(None),
-    time_to: str | None = Query(None),
-    tags: list[str] | None = Query(None, description="Tag filters as key=value"),
-    entity: str | None = Query(None),
-    kind: str | None = Query(None),
+    query: SearchQuery,
+    top_k: TopK = 10,
+    time_from: TimeFrom = None,
+    time_to: TimeTo = None,
+    tags: TagFilters = None,
+    entity: SourceEntity = None,
+    kind: SourceKind = None,
 ):
+    """Same as `GET /search?mode=text`. A frame must contain every word in the query.
+
+    Without the Oracle Text index, it falls back to matching the query as one exact string,
+    and every score is 1.
+    """
     return _run_filtered_search(
         search_text, query, top_k, time_from, time_to, tags, entity, kind,
     )
 
 
-@app.get("/search/vector")
+@app.get(
+    "/search/vector",
+    tags=["Search"],
+    summary="Search frames by meaning",
+    responses=api_docs.responses(api_docs.search_results(0.71), api_docs.BAD_FILTER),
+)
 def route_search_vector(
-    query: str = Query(...),
-    top_k: int = Query(10, ge=1, le=100),
-    time_from: str | None = Query(None),
-    time_to: str | None = Query(None),
-    tags: list[str] | None = Query(None, description="Tag filters as key=value"),
-    entity: str | None = Query(None),
-    kind: str | None = Query(None),
+    query: SearchQuery,
+    top_k: TopK = 10,
+    time_from: TimeFrom = None,
+    time_to: TimeTo = None,
+    tags: TagFilters = None,
+    entity: SourceEntity = None,
+    kind: SourceKind = None,
 ):
+    """Same as `GET /search?mode=vector`. The score is cosine similarity: higher is closer."""
     return _run_filtered_search(
         search_vector, query, top_k, time_from, time_to, tags, entity, kind,
         embedding_provider,
@@ -437,14 +590,27 @@ def route_search_vector(
 # --- Memory card routes ---
 
 
-@app.get("/memory")
+@app.get(
+    "/memory",
+    tags=["Memory cards"],
+    summary="List memory cards",
+    responses=api_docs.responses([api_docs.CARD]),
+)
 def route_list_memory_cards(
-    entity: str | None = Query(None),
-    kind: str | None = Query(None),
-    source_frame_id: int | None = Query(None),
-    limit: int = Query(50, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    entity: Annotated[
+        str | SkipJsonSchema[None], Query(description="Only cards about this entity (exact match)."),
+    ] = None,
+    kind: Annotated[
+        str | SkipJsonSchema[None],
+        Query(description="Only cards of this kind.", json_schema_extra={"enum": sorted(VALID_KINDS)}),
+    ] = None,
+    source_frame_id: Annotated[
+        int | None, Query(description="Only cards extracted from this frame."),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of cards to return.")] = 50,
+    offset: Offset = 0,
 ):
+    """List cards, oldest id first. Expired cards are included until they are deleted."""
     with _db_conn() as conn:
         return list_memory_cards(
             conn, entity=entity, kind=kind,
@@ -452,29 +618,54 @@ def route_list_memory_cards(
         )
 
 
-@app.get("/memory/profile")
+@app.get(
+    "/memory/profile",
+    tags=["Memory cards"],
+    summary="Recall what is known about an entity",
+    responses=api_docs.responses(api_docs.PROFILE),
+)
 def route_memory_profile(
-    entity: str = Query(...),
-    include_expired: bool = Query(False),
+    entity: Annotated[
+        str,
+        Query(
+            description="Entity name (exact match).",
+            openapi_examples={"checkout-api": {"value": "checkout-api"}},
+        ),
+    ],
+    include_expired: Annotated[bool, Query(description="Include cards past their expiry time.")] = False,
 ):
-    """Consolidated memory profile for an entity: cards grouped by slot,
-    ranked by confidence, contradictions flagged, source frames listed."""
+    """Group an entity's cards by slot, highest confidence first, and list up to 10 source frames.
+
+    `contradiction` is true when a slot holds two or more different values with a confidence of
+    at least 0.5. An unknown entity returns empty lists, not a 404.
+    """
     with _db_conn() as conn:
         return get_entity_profile(
             conn, entity, include_expired=include_expired,
         )
 
 
-@app.delete("/memory/expired")
+@app.delete(
+    "/memory/expired",
+    tags=["Memory cards"],
+    summary="Delete all expired memory cards",
+    responses=api_docs.responses({"deleted": 3}),
+)
 def route_delete_expired_memory_cards():
-    """Delete expired memory cards (temporal-memory hygiene)."""
+    """Permanently delete every card past its expiry time, for all entities. Returns how many."""
     with _db_conn() as conn:
         deleted = delete_expired_cards(conn)
         return {"deleted": deleted}
 
 
-@app.get("/memory/{card_id}")
-def route_get_memory_card(card_id: int):
+@app.get(
+    "/memory/{card_id}",
+    tags=["Memory cards"],
+    summary="Get a memory card",
+    responses=api_docs.responses(api_docs.CARD, api_docs.CARD_NOT_FOUND),
+)
+def route_get_memory_card(card_id: CardId):
+    """Return one card, even if it has expired."""
     with _db_conn() as conn:
         card = get_memory_card(conn, card_id)
         if card is None:
@@ -482,8 +673,18 @@ def route_get_memory_card(card_id: int):
         return card
 
 
-@app.post("/memory/extract/{frame_id}")
-def route_extract_memories(frame_id: int):
+@app.post(
+    "/memory/extract/{frame_id}",
+    tags=["Memory cards"],
+    summary="Extract memory cards from a frame",
+    responses=api_docs.responses(api_docs.EXTRACTION, api_docs.FRAME_NOT_FOUND),
+)
+def route_extract_memories(frame_id: FrameId):
+    """Ask the LLM for the facts in a stored frame and save them as cards.
+
+    Needs a running Ollama server. Each call adds new cards, so calling it twice can store
+    the same fact twice.
+    """
     with _db_conn() as conn:
         frame = get_frame(conn, frame_id)
         if frame is None:
@@ -495,8 +696,14 @@ def route_extract_memories(frame_id: int):
         return {"frame_id": frame_id, "cards_created": len(card_ids), "card_ids": card_ids}
 
 
-@app.delete("/memory/{card_id}")
-def route_delete_memory_card(card_id: int):
+@app.delete(
+    "/memory/{card_id}",
+    tags=["Memory cards"],
+    summary="Delete a memory card",
+    responses=api_docs.responses({"deleted": True}, api_docs.CARD_NOT_FOUND),
+)
+def route_delete_memory_card(card_id: CardId):
+    """Permanently delete one card. Its source frame is kept."""
     with _db_conn() as conn:
         deleted = delete_memory_card(conn, card_id)
         if not deleted:
@@ -507,11 +714,17 @@ def route_delete_memory_card(card_id: int):
 # --- Document routes ---
 
 
-@app.get("/documents")
+@app.get(
+    "/documents",
+    tags=["Documents"],
+    summary="List documents",
+    responses=api_docs.responses(api_docs.DOCUMENTS),
+)
 def route_list_documents(
-    limit: int = Query(20, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of documents to return.")] = 20,
+    offset: Offset = 0,
 ):
+    """List uploaded files, oldest id first."""
     with _db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -533,8 +746,14 @@ def route_list_documents(
 # --- Stats ---
 
 
-@app.get("/stats")
+@app.get(
+    "/stats",
+    tags=["Status"],
+    summary="Count frames, cards and documents",
+    responses=api_docs.responses(api_docs.STATS),
+)
 def route_stats():
+    """Return the total number of stored rows of each type."""
     with _db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT COUNT(*) FROM frames")
@@ -553,8 +772,18 @@ def route_stats():
 # --- Health ---
 
 
-@app.get("/health")
+@app.get(
+    "/health",
+    tags=["Status"],
+    summary="Check database health",
+    responses=api_docs.responses(api_docs.HEALTH),
+)
 def route_health():
+    """Report the database connection and which Oracle search features are available.
+
+    Always returns 200, so read `status`: `ok`, or `degraded` when the database cannot be
+    reached or a search index is missing. `degraded_reasons` names any missing index.
+    """
     try:
         with _db_conn() as conn:
             cursor = conn.cursor()
