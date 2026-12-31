@@ -258,16 +258,13 @@ All settings via environment variables with `ORAMEMVID_` prefix:
 | `ORAMEMVID_OLLAMA_URL` | `http://localhost:11434` | Ollama API endpoint |
 | `ORAMEMVID_OLLAMA_MODEL` | `qwen3.5:9b` | LLM for memory extraction |
 | `ORAMEMVID_OLLAMA_EMBED_MODEL` | `all-minilm` | Embedding model when the provider is `ollama`; must output 384 dimensions (see [Bootstrap Notes](#bootstrap-notes)) |
-| `ORAMEMVID_CHUNK_SIZE` | `512` | Words per frame chunk; use `200` with the default model (see below) |
+| `ORAMEMVID_CHUNK_SIZE` | `512` | Most words per frame; a chunk the embedding model finds too long is split further |
 | `ORAMEMVID_CHUNK_OVERLAP` | `50` | Overlap words; must be smaller than chunk size |
 | `ORAMEMVID_MAX_UPLOAD_BYTES` | `52428800` | Maximum `/ingest/file` upload size |
 | `ORAMEMVID_ALLOWED_UPLOAD_EXTENSIONS` | `.txt,.pdf,.docx,.xlsx,.pptx` | Upload extension allowlist |
 | `ORAMEMVID_COMPRESS_PAYLOADS` | `True` | Compress stored text; read when the tables are created |
 | `ORAMEMVID_REQUIRE_ORACLE_TEXT` | `False` | Refuse to start without the Oracle Text index |
 | `ORAMEMVID_REQUIRE_VECTOR_INDEX` | `False` | Refuse to start without the HNSW index |
-
-The default model accepts 512 tokens, which is fewer than 512 words, so a longer text is rejected with
-the default chunk size. Set `ORAMEMVID_CHUNK_SIZE=200` before you store documents.
 
 ## Testing
 
