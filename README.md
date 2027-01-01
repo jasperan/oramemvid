@@ -56,6 +56,7 @@ oramemvid builds that idea on database tables. It shares no code or file format 
 - **Frame**: one piece of text from one source, with a time and a checksum. It never changes after it is committed; whether it is current follows from the frames after it.
 - **Commit**: one ingest, change, delete or purge, or one write of memory cards. Commits are numbered in order, and each carries the checksum of the one before.
 - **Change**: new text at the same URI supersedes the old frames as a whole. Search returns the new text; a rewind returns the old.
+- **Cut**: long text is cut between paragraphs, preferably before a heading, and between lines, sentences or words only when a paragraph is too long. Where it is cut depends on the text around the cut, so an edit replaces the frames near it and the rest reuse the text and embedding already stored.
 - **Repeat**: the same text from another source is a new frame that points at the text and embedding already stored, the way a held picture is not drawn twice.
 - **Delete**: adds a tombstone. The frame leaves current memory and stays in the past.
 - **Purge**: erases the text and its embedding, at every point in time. The frame's header stays, so the timeline still verifies.
@@ -258,8 +259,8 @@ All settings via environment variables with `ORAMEMVID_` prefix:
 | `ORAMEMVID_OLLAMA_URL` | `http://localhost:11434` | Ollama API endpoint |
 | `ORAMEMVID_OLLAMA_MODEL` | `qwen3.5:9b` | LLM for memory extraction |
 | `ORAMEMVID_OLLAMA_EMBED_MODEL` | `all-minilm` | Embedding model when the provider is `ollama`; must output 384 dimensions (see [Bootstrap Notes](#bootstrap-notes)) |
-| `ORAMEMVID_CHUNK_SIZE` | `512` | Most words per frame; a chunk the embedding model finds too long is split further |
-| `ORAMEMVID_CHUNK_OVERLAP` | `50` | Overlap words; must be smaller than chunk size |
+| `ORAMEMVID_CHUNK_SIZE` | `512` | Most words per frame; a frame the embedding model finds too long is cut further |
+| `ORAMEMVID_CHUNK_OVERLAP` | `50` | Words two frames share when a sentence has to be cut between words. Other cuts share none. Must be smaller than chunk size |
 | `ORAMEMVID_MAX_UPLOAD_BYTES` | `52428800` | Maximum `/ingest/file` upload size |
 | `ORAMEMVID_ALLOWED_UPLOAD_EXTENSIONS` | `.txt,.pdf,.docx,.xlsx,.pptx` | Upload extension allowlist |
 | `ORAMEMVID_COMPRESS_PAYLOADS` | `True` | Compress stored text; read when the tables are created |

@@ -1,22 +1,15 @@
 import hashlib
 import os
 import oracledb
+from oramemvid.chunking import chunk_text, validate_chunking
 from oramemvid.embeddings import EmbeddingProvider
 from oramemvid.ledger import Point, frame_visible, open_cursor, transaction
 from oramemvid.llm import LLMProvider
 from oramemvid.versions import Chunk, fit_to_model, put_version
 
 
-def validate_chunking(chunk_size: int, chunk_overlap: int) -> None:
-    if chunk_size <= 0:
-        raise ValueError("chunk_size must be greater than 0")
-    if chunk_overlap < 0:
-        raise ValueError("chunk_overlap must be greater than or equal to 0")
-    if chunk_overlap >= chunk_size:
-        raise ValueError("chunk_overlap must be smaller than chunk_size")
-
-
 def extract_text(file_path: str) -> str:
+    """Read a file as text, with a blank line where one paragraph, sheet or slide ends."""
     ext = os.path.splitext(file_path)[1].lower()
     if ext == ".txt":
         with open(file_path, "r", encoding="utf-8") as f:
@@ -24,56 +17,34 @@ def extract_text(file_path: str) -> str:
     elif ext == ".pdf":
         import pymupdf
         doc = pymupdf.open(file_path)
-        text = ""
-        for page in doc:
-            text += page.get_text() + "\n"
+        blocks = [block for page in doc for block in page.get_text("blocks")]
         doc.close()
-        return text
+        return "\n\n".join(text.strip() for *_, text, _, kind in blocks if kind == 0 and text.strip())
     elif ext == ".docx":
         from docx import Document
         doc = Document(file_path)
-        return "\n".join(p.text for p in doc.paragraphs)
+        return "\n\n".join(p.text for p in doc.paragraphs if p.text.strip())
     elif ext == ".xlsx":
         from openpyxl import load_workbook
         wb = load_workbook(file_path, read_only=True)
-        texts = []
+        sheets = []
         for ws in wb.worksheets:
-            for row in ws.iter_rows(values_only=True):
-                cells = [str(c) for c in row if c is not None]
-                if cells:
-                    texts.append(" | ".join(cells))
+            rows = ([str(c) for c in row if c is not None] for row in ws.iter_rows(values_only=True))
+            sheets.append("\n".join(" | ".join(cells) for cells in rows if cells))
         wb.close()
-        return "\n".join(texts)
+        return "\n\n".join(filter(None, sheets))
     elif ext == ".pptx":
         from pptx import Presentation
         prs = Presentation(file_path)
-        texts = []
+        slides = []
         for slide in prs.slides:
-            for shape in slide.shapes:
-                if shape.has_text_frame:
-                    texts.append(shape.text_frame.text)
-        return "\n".join(texts)
+            texts = (shape.text_frame.text for shape in slide.shapes if shape.has_text_frame)
+            # A line break inside a paragraph is a vertical tab.
+            slides.append("\n".join(text.replace("\v", "\n") for text in texts if text.strip()))
+        return "\n\n".join(filter(None, slides))
     else:
         with open(file_path, "r", encoding="utf-8") as f:
             return f.read()
-
-
-def chunk_text(text: str, chunk_size: int = 512, chunk_overlap: int = 50) -> list[str]:
-    validate_chunking(chunk_size, chunk_overlap)
-    words = text.split()
-    if len(words) <= chunk_size:
-        return [text.strip()] if text.strip() else []
-    chunks = []
-    start = 0
-    while start < len(words):
-        end = start + chunk_size
-        chunk = " ".join(words[start:end])
-        if chunk.strip():
-            chunks.append(chunk)
-        if end >= len(words):
-            break
-        start = end - chunk_overlap
-    return chunks
 
 
 def _hash_file(file_path: str) -> str:
