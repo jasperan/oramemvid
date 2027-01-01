@@ -4,8 +4,9 @@ from dataclasses import dataclass, field
 
 import oracledb
 from oramemvid.config import Settings
+from oramemvid.schema import drop_v1, migrate_to_v2, run_ddl, table_exists, v1_leftovers
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 EMBEDDING_DIMS = 384
 
 _pool: oracledb.ConnectionPool | None = None
@@ -73,14 +74,6 @@ def get_capabilities() -> DatabaseCapabilities:
     )
 
 
-def _table_exists(cursor, table_name: str) -> bool:
-    cursor.execute(
-        "SELECT COUNT(*) FROM user_tables WHERE table_name = :name",
-        {"name": table_name.upper()},
-    )
-    return cursor.fetchone()[0] > 0
-
-
 def _index_exists(cursor, index_name: str) -> bool:
     cursor.execute(
         "SELECT COUNT(*) FROM user_indexes WHERE index_name = :name",
@@ -118,41 +111,64 @@ def _detect_tablespace(cursor) -> str:
     return default_ts  # last resort
 
 
-def init_schema(conn: oracledb.Connection, settings: Settings | None = None):
-    global _capabilities
+def _stored_version(cursor) -> int:
+    cursor.execute("SELECT NVL(MAX(version), 0) FROM schema_version")
+    return int(cursor.fetchone()[0])
+
+
+def _is_ready(cursor) -> bool:
+    return (
+        _stored_version(cursor) >= SCHEMA_VERSION
+        and not v1_leftovers(cursor)
+        and _index_exists(cursor, "PAYLOADS_CONTENT_IDX")
+        and _index_exists(cursor, "PAYLOADS_VEC_IDX")
+    )
+
+
+def _upgrade(conn: oracledb.Connection, settings: Settings) -> dict[str, str]:
+    """Bring the schema to SCHEMA_VERSION. Processes that start together take turns."""
     cursor = conn.cursor()
     tablespace = _detect_tablespace(cursor)
+    try:
+        cursor.execute("LOCK TABLE schema_version IN EXCLUSIVE MODE")
+        if _stored_version(cursor) < 1:
+            _apply_v1(cursor, tablespace)
+            cursor.execute("INSERT INTO schema_version (version) VALUES (1)")
+        if _stored_version(cursor) < 2:
+            migrate_to_v2(conn, tablespace, EMBEDDING_DIMS, settings.compress_payloads)
+            cursor.execute("INSERT INTO schema_version (version) VALUES (2)")
+        conn.commit()
 
-    if not _table_exists(cursor, "SCHEMA_VERSION"):
+        cursor.execute("LOCK TABLE schema_version IN EXCLUSIVE MODE")
+        drop_v1(cursor)
+        reasons = _ensure_optional_indexes(cursor)
+        conn.commit()
+        return reasons
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def init_schema(conn: oracledb.Connection, settings: Settings | None = None):
+    global _capabilities
+    if settings is None:
+        settings = Settings()
+    cursor = conn.cursor()
+
+    if not table_exists(cursor, "SCHEMA_VERSION"):
         cursor.execute(f"""
-            CREATE TABLE schema_version (
+            CREATE TABLE IF NOT EXISTS schema_version (
                 version    NUMBER PRIMARY KEY,
                 applied_at TIMESTAMP DEFAULT SYSTIMESTAMP
-            ) TABLESPACE {tablespace}
+            ) TABLESPACE {_detect_tablespace(cursor)}
         """)
 
-    cursor.execute(
-        "SELECT MAX(version) FROM schema_version"
-    )
-    row = cursor.fetchone()
-    current = row[0] if row[0] is not None else 0
-
-    if current < 1:
-        _apply_v1(cursor, tablespace)
-        cursor.execute(
-            "INSERT INTO schema_version (version) VALUES (1)"
-        )
-
-    capability_reasons = _ensure_optional_indexes(cursor)
+    capability_reasons = {} if _is_ready(cursor) else _upgrade(conn, settings)
     _capabilities = _detect_capabilities(cursor, capability_reasons)
-
-    conn.commit()
 
     # Auto-load ONNX embedding model if configured for in-database embeddings.
     # If this fails, startup fails explicitly. The embedding provider cannot be
     # switched from here because it is selected before schema initialization.
-    if settings is None:
-        settings = Settings()
     if settings.embedding_provider == "oracle_onnx":
         _ensure_onnx_model(
             conn,
@@ -164,9 +180,10 @@ def init_schema(conn: oracledb.Connection, settings: Settings | None = None):
 
 
 def _apply_v1(cursor, ts: str):
+    """Create version 1. A new database starts here too, and then takes the same path as an old one."""
     # documents first (referenced by frames)
-    if not _table_exists(cursor, "DOCUMENTS"):
-        cursor.execute(f"""
+    if not table_exists(cursor, "DOCUMENTS"):
+        run_ddl(cursor, f"""
             CREATE TABLE documents (
                 doc_id        NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 filename      VARCHAR2(1000) NOT NULL,
@@ -178,8 +195,8 @@ def _apply_v1(cursor, ts: str):
             ) TABLESPACE {ts}
         """)
 
-    if not _table_exists(cursor, "FRAMES"):
-        cursor.execute(f"""
+    if not table_exists(cursor, "FRAMES"):
+        run_ddl(cursor, f"""
             CREATE TABLE frames (
                 frame_id      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 uri           VARCHAR2(1000) NOT NULL,
@@ -195,8 +212,8 @@ def _apply_v1(cursor, ts: str):
             ) TABLESPACE {ts}
         """)
 
-    if not _table_exists(cursor, "MEMORY_CARDS"):
-        cursor.execute(f"""
+    if not table_exists(cursor, "MEMORY_CARDS"):
+        run_ddl(cursor, f"""
             CREATE TABLE memory_cards (
                 card_id         NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 entity          VARCHAR2(500) NOT NULL,
@@ -216,45 +233,45 @@ def _apply_v1(cursor, ts: str):
 
 def _ensure_optional_indexes(cursor) -> dict[str, str]:
     reasons: dict[str, str] = {}
-    if _table_exists(cursor, "FRAMES") and not _index_exists(cursor, "FRAMES_CONTENT_IDX"):
+    if not _index_exists(cursor, "PAYLOADS_CONTENT_IDX"):
         try:
-            cursor.execute("""
-                CREATE INDEX frames_content_idx ON frames(content)
+            run_ddl(cursor, """
+                CREATE INDEX payloads_content_idx ON payloads(content)
                     INDEXTYPE IS CTXSYS.CONTEXT
-                    PARAMETERS ('SYNC (ON COMMIT)')
+                    PARAMETERS ('SYNC (ON COMMIT) OPTIMIZE (AUTO_DAILY)')
             """)
         except oracledb.DatabaseError as exc:
             reasons["oracle_text"] = (
-                f"Oracle Text index FRAMES_CONTENT_IDX unavailable: {exc}"
+                f"Oracle Text index PAYLOADS_CONTENT_IDX unavailable: {exc}"
             )
 
-    if _table_exists(cursor, "FRAMES") and not _index_exists(cursor, "FRAMES_VEC_IDX"):
+    if not _index_exists(cursor, "PAYLOADS_VEC_IDX"):
         try:
-            cursor.execute("""
-                CREATE VECTOR INDEX frames_vec_idx ON frames(embedding)
+            run_ddl(cursor, """
+                CREATE VECTOR INDEX payloads_vec_idx ON payloads(embedding)
                     ORGANIZATION INMEMORY NEIGHBOR GRAPH
             """)
         except oracledb.DatabaseError as exc:
             reasons["vector_index"] = (
-                f"Vector index FRAMES_VEC_IDX unavailable: {exc}"
+                f"Vector index PAYLOADS_VEC_IDX unavailable: {exc}"
             )
     return reasons
 
 
 def _detect_capabilities(cursor, reasons: dict[str, str] | None = None) -> DatabaseCapabilities:
     reasons = dict(reasons or {})
-    oracle_text = _index_exists(cursor, "FRAMES_CONTENT_IDX")
-    vector_index = _index_exists(cursor, "FRAMES_VEC_IDX")
+    oracle_text = _index_exists(cursor, "PAYLOADS_CONTENT_IDX")
+    vector_index = _index_exists(cursor, "PAYLOADS_VEC_IDX")
     if not oracle_text:
         reasons.setdefault(
             "oracle_text",
-            "Oracle Text index FRAMES_CONTENT_IDX is not present; "
+            "Oracle Text index PAYLOADS_CONTENT_IDX is not present; "
             "text search will use degraded DBMS_LOB.INSTR mode.",
         )
     if not vector_index:
         reasons.setdefault(
             "vector_index",
-            "Vector index FRAMES_VEC_IDX is not present; vector search will use exact scan.",
+            "Vector index PAYLOADS_VEC_IDX is not present; vector search will use exact scan.",
         )
     return DatabaseCapabilities(
         oracle_text=oracle_text,

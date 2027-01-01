@@ -18,9 +18,71 @@ async def test_server_registers_expected_tools(server):
         "ingest_text", "search", "remember", "recall_entity",
         "list_memory_cards", "get_memory_card", "list_frames",
         "get_frame", "delete_expired_cards", "health",
+        "timeline", "frame_history", "memory_diff", "verify_timeline",
     ):
         assert expected in tools, f"missing tool {expected}"
     assert "what does the system know about X" in tools["recall_entity"]
+
+
+@pytest.mark.asyncio
+async def test_agents_can_rewind_but_never_purge(server):
+    tools = {t.name: t for t in await server.list_tools()}
+    assert not [name for name in tools if "purge" in name]
+    for name in ("search", "recall_entity", "list_frames", "list_memory_cards"):
+        assert "as_of" in tools[name].input_schema["properties"], name
+        assert "as_of" in tools[name].description, name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "arguments", "function"),
+    [
+        ("search", {"query": "x"}, "search_hybrid"),
+        ("search", {"query": "x", "mode": "text"}, "search_text"),
+        ("search", {"query": "x", "mode": "vector"}, "search_vector"),
+        ("recall_entity", {"entity": "x"}, "get_entity_profile"),
+        ("list_frames", {}, "list_frames"),
+        ("list_memory_cards", {}, "list_memory_cards"),
+    ],
+)
+async def test_as_of_reaches_the_core(monkeypatch, server, tool, arguments, function):
+    import oramemvid.mcp_server as mcp_module
+
+    seen = []
+
+    def fake(*_args, **kwargs):
+        seen.append(kwargs["as_of"])
+        return {} if tool == "recall_entity" else []
+
+    monkeypatch.setattr(mcp_module, "_run", lambda callback: callback(None))
+    monkeypatch.setattr(mcp_module, "_provider", object())
+    monkeypatch.setattr(mcp_module, function, fake)
+    for as_of in (7, "2026-05-03", None):
+        await server.call_tool(tool, {**arguments, "as_of": as_of})
+    assert seen == [7, "2026-05-03", None]
+
+
+@pytest.mark.asyncio
+async def test_tool_errors_name_the_problem(monkeypatch, server):
+    import oracledb
+    from mcp.server.mcpserver.exceptions import ToolError
+    from oracledb.errors import _Error
+
+    import oramemvid.mcp_server as mcp_module
+
+    class DownPool:
+        def acquire(self):
+            raise oracledb.OperationalError(
+                _Error("DPY-6005: cannot connect to database."))
+
+    monkeypatch.setattr(mcp_module, "get_pool", lambda _settings: DownPool())
+    with pytest.raises(ToolError, match="Oracle Database is unavailable: DPY-6005"):
+        await server.call_tool("timeline", {})
+
+    monkeypatch.setattr(mcp_module, "_run", lambda callback: callback(None))
+    monkeypatch.setattr(mcp_module, "get_history", lambda _conn, _uri: [])
+    with pytest.raises(ToolError, match="Nothing was ever stored at uri 'notes://nope'"):
+        await server.call_tool("frame_history", {"uri": "notes://nope"})
 
 
 @pytest.mark.asyncio
@@ -45,6 +107,29 @@ def test_parse_tags_accepts_list_and_comma_strings():
 def test_parse_tags_rejects_malformed():
     with pytest.raises(ValueError, match="key=value"):
         parse_tag_filters(["naked"])
+
+
+def test_server_starts_and_explains_when_the_database_is_down(tmp_path):
+    """An agent must get a reason from the tool, not a closed connection."""
+    import asyncio
+    import os
+    import sys
+
+    from mcp import ClientSession, StdioServerParameters, stdio_client
+
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "oramemvid.mcp_server"], cwd=tmp_path,
+        env={**os.environ, "ORAMEMVID_ORACLE_DSN": "127.0.0.1:1/NOPE", "ORAMEMVID_ORACLE_PASSWORD": "x"},
+    )
+
+    async def run():
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.call_tool("timeline", {})
+            assert result.is_error
+            assert "Oracle Database is unavailable" in result.content[0].text
+
+    asyncio.run(run())
 
 
 # --- Live-Oracle end-to-end MCP tool tests ---

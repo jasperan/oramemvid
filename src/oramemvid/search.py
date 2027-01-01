@@ -1,26 +1,39 @@
-import array
 import re
-from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 import oracledb
 
-from oramemvid.embeddings import EmbeddingProvider
+from oramemvid.embeddings import EmbeddingProvider, embed_any_length
+from oramemvid.ledger import (
+    Point,
+    card_visible,
+    frame_visible,
+    open_cursor,
+    resolve_point,
+)
+from oramemvid.ledger import parse_time_bound as _parse_time_bound
 from oramemvid.memory_cards import VALID_KINDS
 
 _TEXT_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _TAG_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _ORACLE_TEXT_TOKEN_LIMIT = 32
 _ORACLE_TEXT_OPERATORS = {"AND", "OR", "NOT", "ACCUM", "NEAR", "WITHIN"}
+_VECTOR_CANDIDATES = 2000
 TEXT_SEARCH_MODES = {"auto", "oracle_text", "degraded_lob"}
+_HIT_FIELDS = (
+    "frame_id", "uri", "title", "content", "content_hash", "created_at", "score",
+    "commit_seq", "supersedes", "checksum",
+)
 
 
 class SearchCapabilityError(RuntimeError):
     """Raised when a requested non-degraded search capability is unavailable."""
 
 
-def _read_content(val):
-    return val.read() if hasattr(val, "read") else val
+def _hit(row) -> dict:
+    hit = dict(zip(_HIT_FIELDS, row))
+    hit["created_at"] = hit["created_at"].isoformat() if hit["created_at"] else None
+    return {**hit, "score": float(hit["score"]), "op": "put", "superseded_by": None, "status": "current"}
 
 
 def _sanitize_text_query(query: str) -> str:
@@ -57,29 +70,6 @@ def parse_tag_filters(tags: list[str] | None) -> dict[str, str] | None:
     return parsed or None
 
 
-def _parse_time_bound(value: str, *, is_end: bool) -> tuple[str, datetime]:
-    raw = value.strip()
-    try:
-        parsed_date = date.fromisoformat(raw)
-        if is_end:
-            return "<", datetime.combine(parsed_date + timedelta(days=1), time.min)
-        return ">=", datetime.combine(parsed_date, time.min)
-    except ValueError:
-        pass
-
-    try:
-        parsed_dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ValueError(
-            "time filters must be ISO dates or datetimes, such as "
-            "2026-05-03 or 2026-05-03T12:30:00Z"
-        ) from exc
-
-    if parsed_dt.tzinfo is not None:
-        parsed_dt = parsed_dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return ("<=" if is_end else ">="), parsed_dt
-
-
 def _build_filters(
     *,
     time_from: str | None = None,
@@ -88,6 +78,7 @@ def _build_filters(
     entity: str | None = None,
     kind: str | None = None,
     frame_alias: str = "f",
+    point: Point = Point(),
 ) -> tuple[str, dict]:
     conditions = []
     params: dict[str, Any] = {}
@@ -122,9 +113,9 @@ def _build_filters(
     if card_conditions:
         conditions.append(
             "EXISTS ("
-            "SELECT 1 FROM memory_cards mc "
-            f"WHERE mc.source_frame_id = {frame_alias}.frame_id "
-            f"AND {' AND '.join(card_conditions)}"
+            "SELECT 1 FROM memory_cards mc JOIN frames home ON home.frame_id = mc.source_frame_id "
+            f"WHERE home.payload_id = {frame_alias}.payload_id "
+            f"AND {' AND '.join(card_conditions)} AND {card_visible('mc', point)}"
             ")"
         )
 
@@ -140,29 +131,31 @@ def search_text(
     entity: str | None = None,
     kind: str | None = None,
     mode: str = "auto",
+    as_of: int | str | None = None,
 ) -> list[dict]:
     if mode not in TEXT_SEARCH_MODES:
         raise ValueError(f"Invalid text search mode: {mode}")
-    cursor = conn.cursor()
+    point = resolve_point(conn, as_of)
+    cursor = open_cursor(conn)
     safe_query = _sanitize_text_query(query)
     if mode == "degraded_lob":
         safe_query = ""
     filter_sql, filter_params = _build_filters(
         time_from=time_from, time_to=time_to, tags=tags,
-        entity=entity, kind=kind,
+        entity=entity, kind=kind, point=point,
     )
-    params: dict = {"top_k": top_k, **filter_params}
+    params: dict = {"top_k": top_k, **point.binds, **filter_params}
 
     # Try Oracle Text CONTAINS first unless the caller explicitly selected
     # the degraded CLOB-safe fallback.
     if safe_query and mode != "degraded_lob":
         try:
             cursor.execute(f"""
-                SELECT f.frame_id, f.uri, f.title, f.content, f.content_hash, f.created_at,
-                       SCORE(1) AS relevance
-                FROM frames f
-                WHERE CONTAINS(f.content, :query, 1) > 0 {filter_sql}
-                ORDER BY relevance DESC
+                SELECT f.frame_id, f.uri, f.title, p.content, f.content_hash, f.created_at,
+                       SCORE(1) AS relevance, f.commit_seq, f.supersedes, f.checksum
+                FROM payloads p JOIN frames f ON f.payload_id = p.payload_id
+                WHERE CONTAINS(p.content, :query, 1) > 0 AND {frame_visible('f', point)} {filter_sql}
+                ORDER BY relevance DESC, f.frame_id DESC
                 FETCH FIRST :top_k ROWS ONLY
             """, {**params, "query": safe_query})
         except oracledb.DatabaseError as exc:
@@ -172,42 +165,24 @@ def search_text(
                 ) from exc
             safe_query = ""
         else:
-            return [
-                {
-                    "frame_id": r[0], "uri": r[1], "title": r[2],
-                    "content": _read_content(r[3]), "content_hash": r[4],
-                    "created_at": r[5].isoformat() if r[5] else None,
-                    "score": float(r[6]),
-                }
-                for r in cursor.fetchall()
-            ]
+            return [_hit(row) for row in cursor.fetchall()]
 
     if mode == "oracle_text" and not safe_query:
         return []
 
-    if not safe_query:
-        # Fallback to DBMS_LOB.INSTR for CLOB-safe text search
-        if not query.strip():
-            return []
-        params["like_query"] = query
-        cursor.execute(f"""
-            SELECT f.frame_id, f.uri, f.title, f.content, f.content_hash, f.created_at,
-                   1 AS relevance
-            FROM frames f
-            WHERE DBMS_LOB.INSTR(f.content, :like_query) > 0 {filter_sql}
-            ORDER BY f.created_at DESC
-            FETCH FIRST :top_k ROWS ONLY
-        """, params)
-
-    return [
-        {
-            "frame_id": r[0], "uri": r[1], "title": r[2],
-            "content": _read_content(r[3]), "content_hash": r[4],
-            "created_at": r[5].isoformat() if r[5] else None,
-            "score": float(r[6]),
-        }
-        for r in cursor.fetchall()
-    ]
+    # Fallback to DBMS_LOB.INSTR for CLOB-safe text search
+    if not query.strip():
+        return []
+    params["like_query"] = query
+    cursor.execute(f"""
+        SELECT f.frame_id, f.uri, f.title, p.content, f.content_hash, f.created_at,
+               1 AS relevance, f.commit_seq, f.supersedes, f.checksum
+        FROM payloads p JOIN frames f ON f.payload_id = p.payload_id
+        WHERE DBMS_LOB.INSTR(p.content, :like_query) > 0 AND {frame_visible('f', point)} {filter_sql}
+        ORDER BY f.created_at DESC
+        FETCH FIRST :top_k ROWS ONLY
+    """, params)
+    return [_hit(row) for row in cursor.fetchall()]
 
 
 def search_vector(
@@ -216,43 +191,41 @@ def search_vector(
     tags: dict[str, Any] | None = None,
     entity: str | None = None,
     kind: str | None = None,
+    as_of: int | str | None = None,
 ) -> list[dict]:
-    cursor = conn.cursor()
+    point = resolve_point(conn, as_of)
+    cursor = open_cursor(conn)
     filter_sql, filter_params = _build_filters(
         time_from=time_from, time_to=time_to, tags=tags,
-        entity=entity, kind=kind,
+        entity=entity, kind=kind, point=point,
     )
-    params: dict = {"top_k": top_k, **filter_params}
+    query_vector, _ = embed_any_length(conn, provider, query)
+    params: dict = {"top_k": top_k, "query_vec": query_vector, **point.binds, **filter_params}
 
-    if provider.is_in_database:
-        params["query"] = query
-        sql = f"""
-            SELECT f.frame_id, f.uri, f.title, f.content, f.content_hash, f.created_at,
-                   VECTOR_DISTANCE(f.embedding, {provider.sql_fragment(':query')}, COSINE) AS distance
-            FROM frames f WHERE f.embedding IS NOT NULL {filter_sql}
-            ORDER BY distance ASC
-            FETCH FIRST :top_k ROWS ONLY
-        """
-    else:
-        query_vec = provider.embed(query)
-        params["query_vec"] = array.array('f', query_vec)
-        sql = f"""
-            SELECT f.frame_id, f.uri, f.title, f.content, f.content_hash, f.created_at,
-                   VECTOR_DISTANCE(f.embedding, :query_vec, COSINE) AS distance
-            FROM frames f WHERE f.embedding IS NOT NULL {filter_sql}
-            ORDER BY distance ASC
-            FETCH FIRST :top_k ROWS ONLY
-        """
-
-    cursor.execute(sql, params)
+    # The index gives the nearest payloads, whatever their frames are now. When top_k of them are
+    # visible, nothing nearer was left out. Replaced frames or a narrow filter can leave fewer, and
+    # then all payloads are compared. Asking for many also makes the index search more thorough.
+    for candidates in (max(_VECTOR_CANDIDATES, 2 * top_k), None):
+        nearest = f"ORDER BY distance FETCH APPROX FIRST {candidates} ROWS ONLY" if candidates else ""
+        cursor.execute(f"""
+            SELECT f.frame_id, f.uri, f.title, p.content, f.content_hash, f.created_at,
+                   near.distance, f.commit_seq, f.supersedes, f.checksum
+            FROM (
+                SELECT payload_id, VECTOR_DISTANCE(embedding, :query_vec, COSINE) AS distance
+                FROM payloads {nearest}
+            ) near
+            JOIN payloads p ON p.payload_id = near.payload_id
+            JOIN frames f ON f.payload_id = p.payload_id
+            WHERE p.purge_seq IS NULL AND {frame_visible('f', point)} {filter_sql}
+            ORDER BY near.distance, f.frame_id DESC
+            FETCH EXACT FIRST :top_k ROWS ONLY
+        """, params)
+        rows = cursor.fetchall()
+        if len(rows) >= top_k:
+            break
     return [
-        {
-            "frame_id": r[0], "uri": r[1], "title": r[2],
-            "content": _read_content(r[3]), "content_hash": r[4],
-            "created_at": r[5].isoformat() if r[5] else None,
-            "score": 1.0 - float(r[6]) if r[6] is not None else 0.0,
-        }
-        for r in cursor.fetchall()
+        _hit((*row[:6], 1.0 - float(row[6]) if row[6] is not None else 0.0, *row[7:]))
+        for row in rows
     ]
 
 
@@ -263,14 +236,15 @@ def search_hybrid(
     tags: dict[str, Any] | None = None,
     entity: str | None = None,
     kind: str | None = None,
+    as_of: int | str | None = None,
 ) -> list[dict]:
     text_results = search_text(
         conn, query, top_k=top_k * 2, time_from=time_from, time_to=time_to,
-        tags=tags, entity=entity, kind=kind,
+        tags=tags, entity=entity, kind=kind, as_of=as_of,
     )
     vector_results = search_vector(
         conn, query, provider, top_k=top_k * 2, time_from=time_from, time_to=time_to,
-        tags=tags, entity=entity, kind=kind,
+        tags=tags, entity=entity, kind=kind, as_of=as_of,
     )
 
     scores: dict[int, float] = {}

@@ -1,3 +1,5 @@
+import uuid
+
 import pytest
 from oramemvid.frames import create_frame, get_frame, list_frames, delete_frame
 from oramemvid.embeddings import OllamaEmbedding
@@ -36,15 +38,19 @@ def test_create_and_get_frame(db_conn, mock_ollama_provider):
 
 
 def test_create_duplicate_frame_returns_existing(db_conn, mock_ollama_provider):
-    content = "Duplicate content test string."
+    content = f"Duplicate content test string {uuid.uuid4()}."
     with patch.object(mock_ollama_provider, "embed", side_effect=_mock_embed):
         id1 = create_frame(
             conn=db_conn, uri="test://dup1", content=content, provider=mock_ollama_provider,
         )
         id2 = create_frame(
+            conn=db_conn, uri="test://dup1", content=content, provider=mock_ollama_provider,
+        )
+        elsewhere = create_frame(
             conn=db_conn, uri="test://dup2", content=content, provider=mock_ollama_provider,
         )
     assert id1 == id2
+    assert elsewhere != id1
 
 
 def test_list_frames(db_conn, mock_ollama_provider):
@@ -62,7 +68,8 @@ def test_delete_frame(db_conn, mock_ollama_provider):
         )
     deleted = delete_frame(db_conn, frame_id)
     assert deleted is True
-    assert get_frame(db_conn, frame_id) is None
+    assert get_frame(db_conn, frame_id)["status"] == "tombstoned"
+    assert frame_id not in {frame["frame_id"] for frame in list_frames(db_conn, limit=100_000)}
 
 
 def test_get_nonexistent_frame(db_conn):
@@ -92,5 +99,3 @@ def test_delete_frame_updates_document_total_frames(db_conn, mock_ollama_provide
         assert cur.fetchone()[0] == 1
     finally:
         delete_frame(db_conn, ids[1])
-        cur.execute("DELETE FROM documents WHERE doc_id = :d", {"d": doc_id})
-        db_conn.commit()
