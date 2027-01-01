@@ -1,6 +1,10 @@
 import os
+import uuid
 from unittest.mock import patch
+from oramemvid import ingest
+from oramemvid.frames import get_frame
 from oramemvid.ingest import extract_text, chunk_text, ingest_file, ingest_text
+from oramemvid.timeline import get_history
 from oramemvid.embeddings import OllamaEmbedding
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
@@ -80,6 +84,65 @@ def test_chunk_text_has_no_redundant_trailing_chunk():
     exact = " ".join(f"w{i}" for i in range(17))
     chunks = chunk_text(exact, chunk_size=10, chunk_overlap=3)
     assert len(chunks) == 2
+
+
+def _word_windows(text, size=512, overlap=50):
+    """The cuts made before text was cut at paragraphs."""
+    words = text.split()
+    return [" ".join(words[n:n + size]) for n in range(0, max(len(words) - overlap, 1), size - overlap)]
+
+
+def _long_text(token):
+    return "\n\n".join(f"{token} paragraph {n} says " + f"word{n} " * 60 for n in range(40)).strip()
+
+
+def test_text_stored_with_the_old_cuts_gets_one_new_version_once(db_conn, monkeypatch):
+    token = uuid.uuid4().hex
+    uri, text = f"test://{token}", _long_text(token)
+    provider = OllamaEmbedding(ollama_url="http://localhost:11434", model="all-minilm")
+    monkeypatch.setattr(provider, "embed", lambda _text: [0.1] * 384)
+    with monkeypatch.context() as patch_:
+        patch_.setattr(ingest, "chunk_text", _word_windows)
+        old = ingest_text(db_conn, text, uri, provider)
+
+    new = ingest_text(db_conn, text, uri, provider)
+    assert new["commit_seq"] > old["commit_seq"]
+    assert new["superseded"] == old["total_frames"]
+    again = ingest_text(db_conn, text, uri, provider)
+    assert (again["commit_seq"], again["frame_ids"], again["superseded"]) == (
+        new["commit_seq"], new["frame_ids"], 0,
+    )
+    assert [v["commit_seq"] for v in get_history(db_conn, uri)] == [old["commit_seq"], new["commit_seq"]]
+
+
+def test_an_unchanged_file_keeps_the_old_cuts_until_it_changes(db_conn, monkeypatch, tmp_path):
+    token = uuid.uuid4().hex
+    path = tmp_path / f"{token}.txt"
+    path.write_text(_long_text(token))
+    provider = OllamaEmbedding(ollama_url="http://localhost:11434", model="all-minilm")
+    monkeypatch.setattr(provider, "embed", lambda _text: [0.1] * 384)
+    with monkeypatch.context() as patch_:
+        patch_.setattr(ingest, "chunk_text", _word_windows)
+        old = ingest_file(db_conn, str(path), provider)
+
+    same = ingest_file(db_conn, str(path), provider)
+    assert same["skipped"] and same["commit_seq"] == old["commit_seq"]
+    path.write_text(f"{path.read_text()}\n\nOne more paragraph.")
+    changed = ingest_file(db_conn, str(path), provider)
+    assert changed["superseded"] == old["total_frames"]
+    assert "\n\n" in get_frame(db_conn, changed["frame_ids"][0])["content"]
+
+
+def test_an_early_edit_embeds_only_the_pieces_around_it(db_conn, monkeypatch):
+    token = uuid.uuid4().hex
+    uri, text = f"test://{token}", _long_text(token)
+    provider, embedded = OllamaEmbedding(ollama_url="http://localhost:11434", model="all-minilm"), []
+    monkeypatch.setattr(provider, "embed", lambda text: embedded.append(text) or [0.1] * 384)
+    first = ingest_text(db_conn, text, uri, provider)
+    assert len(embedded) == first["total_frames"] > 5
+    embedded.clear()
+    ingest_text(db_conn, f"A new first paragraph.\n\n{text}", uri, provider)
+    assert 1 <= len(embedded) <= 3
 
 
 class _CountingLLM:
