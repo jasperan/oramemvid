@@ -19,7 +19,7 @@ from oramemvid.config import get_settings
 from oramemvid.db import close_pool, get_capabilities, get_pool, init_schema
 from oramemvid.embeddings import get_embedding_provider
 from oramemvid.entity_profile import get_entity_profile
-from oramemvid.errors import TextTooLongError, explain
+from oramemvid.errors import LLMReplyError, ServiceUnavailableError, TextTooLongError, explain
 from oramemvid.frames import count_frames, delete_frame, get_frame, list_frames
 from oramemvid.ingest import ingest_file, ingest_text
 from oramemvid.llm import get_llm_provider
@@ -300,11 +300,18 @@ app = FastAPI(
 
 @app.exception_handler(oracledb.Error)
 @app.exception_handler(httpx.HTTPError)
+@app.exception_handler(ServiceUnavailableError)
+@app.exception_handler(LLMReplyError)
 async def explain_failure(_request: Request, exc: Exception):
     explained = explain(exc)
     if explained is None:
         raise exc
-    status = 422 if isinstance(explained, TextTooLongError) else 503
+    if isinstance(explained, TextTooLongError):
+        status = 422
+    elif isinstance(explained, LLMReplyError):
+        status = 502
+    else:
+        status = 503
     return JSONResponse({"detail": str(explained)}, status_code=status)
 
 
@@ -346,7 +353,7 @@ class IngestTextRequest(BaseModel):
     )
     extract_memories: bool = Field(
         False,
-        description="Also extract memory cards from new frames. Needs a running Ollama server.",
+        description="Also extract memory cards from new frames. Needs the configured LLM server.",
         examples=[False],
     )
 
@@ -456,7 +463,7 @@ def route_ingest_file(
         bool,
         Query(
             description=(
-                "Also extract memory cards from new frames. Needs a running Ollama server. "
+                "Also extract memory cards from new frames. Needs the configured LLM server. "
                 "Send it in the URL, not as a form field."
             ),
         ),
@@ -887,8 +894,8 @@ def route_get_memory_card(card_id: CardId):
 def route_extract_memories(frame_id: FrameId):
     """Ask the LLM for the facts in a stored frame and save them as cards.
 
-    Needs a running Ollama server. The frame must be current. Each call adds new cards, so calling it twice can store
-    the same fact twice.
+    Needs the configured LLM server. The frame must be current. Each call adds new cards, so calling it
+    twice can store the same fact twice.
     """
     with _db_conn() as conn:
         frame = _require_text(conn, frame_id)

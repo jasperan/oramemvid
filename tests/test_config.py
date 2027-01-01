@@ -38,3 +38,32 @@ def test_upload_extension_set_normalizes_values():
         allowed_upload_extensions=".TXT, .pdf",
     )
     assert settings.upload_extension_set == {".txt", ".pdf"}
+
+
+def test_llm_provider_defaults_and_muse_settings():
+    s = Settings(oracle_password="test")
+    assert s.llm_provider == "ollama"
+    assert s.muse_base_url == "http://127.0.0.1:8020/v1"
+    assert s.muse_model == "muse-glimmer"
+    assert s.muse_max_tokens == 4096
+    muse = Settings(
+        oracle_password="test",
+        llm_provider="muse",
+        muse_base_url="http://127.0.0.1:9000/v1",
+        muse_model="other-name",
+        muse_max_tokens=8192,
+    )
+    assert muse.llm_provider == "muse"
+    assert muse.muse_base_url == "http://127.0.0.1:9000/v1"
+    assert muse.muse_model == "other-name"
+    assert muse.muse_max_tokens == 8192
+
+
+def test_llm_provider_rejects_unknown_names():
+    with pytest.raises(ValueError):
+        Settings(oracle_password="test", llm_provider="unknown")
+
+
+def test_muse_max_tokens_must_be_positive():
+    with pytest.raises(ValueError, match="greater than 0"):
+        Settings(oracle_password="test", muse_max_tokens=0)

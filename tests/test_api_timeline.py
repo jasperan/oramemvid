@@ -7,6 +7,7 @@ from httpx import ASGITransport, AsyncClient
 from oracledb.errors import _Error
 
 from oramemvid import api
+from oramemvid.errors import LLMReplyError
 
 
 @pytest.fixture
@@ -164,6 +165,20 @@ async def test_ollama_down_is_503_and_is_not_blamed_on_the_database(monkeypatch,
     )
     assert response.status_code == 503
     assert "Ollama request failed: [Errno 111]" in response.json()["detail"]
+
+
+async def test_a_model_reply_with_no_answer_is_502_and_names_the_limit(monkeypatch, conn, client):
+    def no_answer(**_kwargs):
+        raise LLMReplyError(
+            "Muse-Glimmer used all 4096 tokens on reasoning and returned no answer."
+        )
+
+    monkeypatch.setattr(api, "ingest_text", no_answer)
+    response = await client.post(
+        "/ingest/text", json={"text": "x", "uri": "notes://a", "extract_memories": True},
+    )
+    assert response.status_code == 502
+    assert "4096 tokens" in response.json()["detail"]
 
 
 async def test_a_failed_statement_is_not_reported_as_an_outage(monkeypatch, conn, client):
