@@ -278,7 +278,7 @@ All settings via environment variables with `ORAMEMVID_` prefix:
 [Muse-Glimmer 1.5 30B (Ora 1.9bpw)](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR)
 can extract memory cards instead of Ollama. Set `ORAMEMVID_LLM_PROVIDER=muse`; it is not the
 default. It is text-only and needs its own OpenAI-compatible server (ExLlamaV3 through TabbyAPI,
-about 8.7 GB of free GPU memory); Ollama and llama.cpp cannot load it. Point
+about 8.7 GB of free GPU memory); Ollama and llama.cpp cannot load it. Add `--served-model-name muse-glimmer --port 8020 --disable-auth true --max-seq-len 32768` to the model page's TabbyAPI start command, and keep it on `127.0.0.1`, because it has no login. Point
 `ORAMEMVID_MUSE_BASE_URL` (default `http://127.0.0.1:8020/v1`) at that server, and change
 `ORAMEMVID_MUSE_MODEL` only if the server names the model differently. No API key is needed.
 
