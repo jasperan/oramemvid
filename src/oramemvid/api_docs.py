@@ -12,13 +12,13 @@ Start here:
 
 1. Add text with `POST /ingest/text`.
 2. Find it with `GET /search`.
-3. To get memory cards, ingest with `extract_memories` set to true. This needs a running Ollama server.
+3. To get memory cards, ingest with `extract_memories` set to true. This needs the configured LLM server (Ollama by default, or Muse-Glimmer).
 4. Read what was learned about an entity with `GET /memory/profile`.
 5. See what changed with `GET /timeline`, then pass a `commit_seq` or a date as `as_of` to read memory as it was then.
 
 A delete hides a frame from current memory and keeps it in history. Only `POST /frames/{frame_id}/purge` erases text, and it cannot be undone.
 
-The API has no authentication. Keep it on a trusted network. When the database or Ollama cannot be reached, a route that needs it answers 503 and names it.
+The API has no authentication. Keep it on a trusted network. When the database or the LLM server cannot be reached, a route that needs it answers 503 and names it; a model reply with no answer answers 502.
 """
 
 TAGS = [

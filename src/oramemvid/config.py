@@ -11,8 +11,12 @@ class Settings(BaseSettings):
     oracle_password: str = ""
     oracle_admin_user: str | None = None
     oracle_admin_password: str | None = None
+    llm_provider: Literal["ollama", "muse"] = "ollama"
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3.5:9b"
+    muse_base_url: str = "http://127.0.0.1:8020/v1"
+    muse_model: str = "muse-glimmer"
+    muse_max_tokens: int = 4096
     embedding_provider: Literal["oracle_onnx", "ollama", "sentence_transformers"] = "oracle_onnx"
     onnx_model_name: str = "all_minilm_l6_v2"
     onnx_directory_name: str = "onnx_model_dir"
@@ -27,7 +31,7 @@ class Settings(BaseSettings):
 
     model_config = {"env_prefix": "ORAMEMVID_", "env_file": ".env"}
 
-    @field_validator("chunk_size", "max_upload_bytes")
+    @field_validator("chunk_size", "max_upload_bytes", "muse_max_tokens")
     @classmethod
     def _positive_int(cls, value: int) -> int:
         if value <= 0:

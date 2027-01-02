@@ -7,15 +7,21 @@ _CONNECTION_CODES = ("DPY-6", "DPY-1001", "DPY-1002", "DPY-4005", "DPY-4011")
 
 
 class ServiceUnavailableError(RuntimeError):
-    """The database or the Ollama server cannot be reached."""
+    """The database or the configured LLM server cannot be reached."""
+
+
+class LLMReplyError(RuntimeError):
+    """The LLM answered without a usable reply."""
 
 
 class TextTooLongError(ValueError):
     """A text does not fit the embedding model."""
 
 
-def explain(exc: Exception) -> ServiceUnavailableError | TextTooLongError | None:
+def explain(exc: Exception) -> ServiceUnavailableError | LLMReplyError | TextTooLongError | None:
     """Translate a client library's error into one that says what to do, or None for a bug."""
+    if isinstance(exc, (ServiceUnavailableError, LLMReplyError)):
+        return exc
     if isinstance(exc, httpx.HTTPError):
         return ServiceUnavailableError(
             f"Ollama request failed: {exc}. "

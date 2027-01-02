@@ -168,8 +168,9 @@ curl "http://localhost:8000/memory/profile?entity=checkout-api"
 ```
 
 The two `/memory` reads stay empty until something creates memory cards: ingest with
-`extract_memories` set to true, or call the MCP `remember` tool. Extraction needs Ollama
-running at `ORAMEMVID_OLLAMA_URL` with the `ORAMEMVID_OLLAMA_MODEL` model pulled.
+`extract_memories` set to true, or call the MCP `remember` tool. Extraction uses the configured
+LLM: Ollama at `ORAMEMVID_OLLAMA_URL` with the `ORAMEMVID_OLLAMA_MODEL` model pulled by default,
+or [Muse-Glimmer](#muse-glimmer) when `ORAMEMVID_LLM_PROVIDER=muse`.
 
 ## MCP Server
 
@@ -257,8 +258,12 @@ All settings via environment variables with `ORAMEMVID_` prefix:
 | `ORAMEMVID_ORACLE_PASSWORD` | (required) | Database password |
 | `ORAMEMVID_EMBEDDING_PROVIDER` | `oracle_onnx` | `oracle_onnx`, `ollama`, or `sentence_transformers` |
 | `ORAMEMVID_ONNX_MODEL_NAME` | `all_minilm_l6_v2` | Oracle mining model name |
+| `ORAMEMVID_LLM_PROVIDER` | `ollama` | LLM for memory extraction: `ollama` or `muse` (Muse-Glimmer) |
 | `ORAMEMVID_OLLAMA_URL` | `http://localhost:11434` | Ollama API endpoint |
-| `ORAMEMVID_OLLAMA_MODEL` | `qwen3.5:9b` | LLM for memory extraction |
+| `ORAMEMVID_OLLAMA_MODEL` | `qwen3.5:9b` | Ollama model for memory extraction |
+| `ORAMEMVID_MUSE_BASE_URL` | `http://127.0.0.1:8020/v1` | Muse-Glimmer OpenAI-compatible endpoint |
+| `ORAMEMVID_MUSE_MODEL` | `muse-glimmer` | Model name sent to the Muse-Glimmer server |
+| `ORAMEMVID_MUSE_MAX_TOKENS` | `4096` | Token budget for one Muse-Glimmer reply, reasoning included |
 | `ORAMEMVID_OLLAMA_EMBED_MODEL` | `all-minilm` | Embedding model when the provider is `ollama`; must output 384 dimensions (see [Bootstrap Notes](#bootstrap-notes)) |
 | `ORAMEMVID_CHUNK_SIZE` | `512` | Most words per frame; a frame the embedding model finds too long is cut further |
 | `ORAMEMVID_CHUNK_OVERLAP` | `50` | Words two frames share when a sentence has to be cut between words. Other cuts share none. Must be smaller than chunk size |
@@ -267,6 +272,20 @@ All settings via environment variables with `ORAMEMVID_` prefix:
 | `ORAMEMVID_COMPRESS_PAYLOADS` | `True` | Compress stored text; read when the tables are created |
 | `ORAMEMVID_REQUIRE_ORACLE_TEXT` | `False` | Refuse to start without the Oracle Text index |
 | `ORAMEMVID_REQUIRE_VECTOR_INDEX` | `False` | Refuse to start without the HNSW index |
+
+### Muse-Glimmer
+
+[Muse-Glimmer 1.5 30B (Ora 1.9bpw)](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR)
+can extract memory cards instead of Ollama. Set `ORAMEMVID_LLM_PROVIDER=muse`; it is not the
+default. It is text-only and needs its own OpenAI-compatible server (ExLlamaV3 through TabbyAPI,
+about 8.7 GB of free GPU memory); Ollama and llama.cpp cannot load it. Add `--served-model-name muse-glimmer --port 8020 --disable-auth true --max-seq-len 32768` to the model page's TabbyAPI start command, and keep it on `127.0.0.1`, because it has no login. Point
+`ORAMEMVID_MUSE_BASE_URL` (default `http://127.0.0.1:8020/v1`) at that server, and change
+`ORAMEMVID_MUSE_MODEL` only if the server names the model differently. No API key is needed.
+
+Muse-Glimmer reasons before it answers, and the reasoning counts against
+`ORAMEMVID_MUSE_MAX_TOKENS` (4096 by default, with `reasoning_effort` low). If reasoning uses up
+the budget the server returns an empty answer; oramemvid reports that as a 502 naming the limit.
+It has no embeddings, so `ORAMEMVID_EMBEDDING_PROVIDER` still picks the embedding model.
 
 ## Testing
 
